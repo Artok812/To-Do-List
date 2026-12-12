@@ -1,0 +1,332 @@
+"""Render the To-Do list to an image of a given aspect ratio and set Windows wallpaper."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Mapping, Sequence
+
+from PIL import Image, ImageDraw, ImageFont
+
+from storage import TaskItem, format_fixed_date, get_task_text, sort_long_term_tasks
+
+
+SPI_SETDESKWALLPAPER = 20
+SPIF_UPDATEINIFILE = 0x01
+SPIF_SENDCHANGE = 0x02
+
+
+FontType = ImageFont.FreeTypeFont | ImageFont.ImageFont
+
+
+def _load_font(size: int, bold: bool = False) -> FontType:
+    """Load a clean Windows sans-serif font, falling back to Pillow default."""
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    candidates = (
+        ["segoeuib.ttf", "arialbd.ttf", "calibrib.ttf"]
+        if bold
+        else ["segoeui.ttf", "arial.ttf", "calibri.ttf"]
+    )
+    for name in candidates:
+        font_path = win_fonts / name
+        if font_path.exists():
+            try:
+                return ImageFont.truetype(str(font_path), size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _load_mono_font(size: int) -> FontType:
+    """Load a fixed-width Windows monospace font for uniform-length date badges."""
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    for name in ("consola.ttf", "cour.ttf", "lucon.ttf"):
+        font_path = win_fonts / name
+        if font_path.exists():
+            try:
+                return ImageFont.truetype(str(font_path), size=size)
+            except OSError:
+                continue
+    return _load_font(size, bold=False)
+
+
+def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: FontType, max_width: int) -> list[str]:
+    """Word-wrap text to fit within max_width pixels."""
+    words = text.split()
+    if not words:
+        return [""]
+
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip() if current else word
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if bbox[2] - bbox[0] <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+                current = word
+            else:
+                # Hard-break a single very long token
+                chunk = ""
+                for ch in word:
+                    test = chunk + ch
+                    tb = draw.textbbox((0, 0), test, font=font)
+                    if tb[2] - tb[0] <= max_width or not chunk:
+                        chunk = test
+                    else:
+                        lines.append(chunk)
+                        chunk = ch
+                current = chunk
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _draw_task_panel(
+    draw: ImageDraw.ImageDraw,
+    box: tuple[int, int, int, int],
+    title: str,
+    tasks: Sequence[str | tuple[str, str]],
+    accent_color: tuple[int, int, int],
+    is_completed: bool,
+    scale: float,
+    empty_msg: str | None = None,
+) -> None:
+    """Draw a rounded card containing a section header and wrapped task rows."""
+    x1, y1, x2, y2 = box
+    radius = max(10, int(20 * scale))
+    pad = max(14, int(28 * scale))
+
+    # Card background and subtle border
+    draw.rounded_rectangle(
+        box,
+        radius=radius,
+        fill=(25, 25, 25),
+        outline=(48, 48, 48),
+        width=max(1, int(2 * scale)),
+    )
+
+    title_font = _load_font(max(16, int(30 * scale)), bold=True)
+    item_font = _load_font(max(13, int(22 * scale)), bold=False)
+    count_font = _load_font(max(12, int(18 * scale)), bold=True)
+
+    # Top accent pill + section title
+    bar_w = max(4, int(6 * scale))
+    bar_h = max(18, int(30 * scale))
+    draw.rounded_rectangle(
+        (x1 + pad, y1 + pad, x1 + pad + bar_w, y1 + pad + bar_h),
+        radius=max(2, bar_w // 2),
+        fill=accent_color,
+    )
+    draw.text(
+        (x1 + pad + bar_w + int(12 * scale), y1 + pad - int(2 * scale)),
+        title,
+        font=title_font,
+        fill=(242, 245, 250),
+    )
+
+    count_text = str(len(tasks))
+    cb = draw.textbbox((0, 0), count_text, font=count_font)
+    cw = cb[2] - cb[0]
+    ch = cb[3] - cb[1]
+    pill_pad_x = int(12 * scale)
+    pill_pad_y = int(5 * scale)
+    pill_x2 = x2 - pad
+    pill_x1 = pill_x2 - cw - pill_pad_x * 2
+    pill_y1 = y1 + pad
+    pill_y2 = pill_y1 + ch + pill_pad_y * 2
+    draw.rounded_rectangle(
+        (pill_x1, pill_y1, pill_x2, pill_y2),
+        radius=max(6, int(12 * scale)),
+        fill=(40, 40, 40),
+    )
+    draw.text(
+        (pill_x1 + pill_pad_x, pill_y1 + pill_pad_y - int(2 * scale)),
+        count_text,
+        font=count_font,
+        fill=accent_color,
+    )
+
+    # Divider line
+    cursor_y = y1 + pad + bar_h + int(16 * scale)
+    draw.line(
+        (x1 + pad, cursor_y, x2 - pad, cursor_y),
+        fill=(48, 48, 48),
+        width=max(1, int(1.5 * scale)),
+    )
+    cursor_y += int(18 * scale)
+
+    if not tasks:
+        fallback_msg = "No completed tasks yet." if is_completed else "All caught up! Nothing pending."
+        draw.text((x1 + pad, cursor_y), empty_msg or fallback_msg, font=item_font, fill=(138, 148, 166))
+        return
+
+    line_height = max(18, int(28 * scale))
+    row_gap = max(8, int(14 * scale))
+    bottom_limit = y2 - pad - line_height
+
+    mono_font = _load_mono_font(max(11, int(17 * scale)))
+    sample_bbox = draw.textbbox((0, 0), "00-AAA-0000", font=mono_font)
+    badge_text_w = sample_bbox[2] - sample_bbox[0]
+    badge_text_h = sample_bbox[3] - sample_bbox[1]
+    badge_pad_x = max(6, int(10 * scale))
+    badge_pad_y = max(3, int(5 * scale))
+    badge_w = badge_text_w + badge_pad_x * 2
+    badge_h = badge_text_h + badge_pad_y * 2
+    badge_gap = max(8, int(12 * scale))
+
+    bullet_d = max(6, int(8 * scale))
+    bullet_gap = max(8, int(12 * scale))
+
+    for idx, entry in enumerate(tasks):
+        bullet_x = x1 + pad
+        if isinstance(entry, tuple):
+            badge_text, task_text = entry
+            bx1 = bullet_x + bullet_d + bullet_gap
+            text_x = bx1 + badge_w + badge_gap
+        else:
+            badge_text, task_text = None, entry
+            bx1 = 0
+            text_x = bullet_x + bullet_d + bullet_gap
+
+        max_text_w = max(60, (x2 - pad) - text_x)
+        wrapped = _wrap_text(draw, task_text, item_font, max_text_w)
+        needed_h = len(wrapped) * line_height + row_gap
+        if cursor_y + needed_h > bottom_limit and idx < len(tasks):
+            remaining = len(tasks) - idx
+            draw.text(
+                (x1 + pad, cursor_y),
+                f"+ {remaining} more task{'s' if remaining != 1 else ''}...",
+                font=item_font,
+                fill=(154, 165, 184),
+            )
+            break
+
+        bullet_top = cursor_y + max(2, (line_height - bullet_d) // 2 + int(2 * scale))
+        draw.ellipse(
+            (bullet_x, bullet_top, bullet_x + bullet_d, bullet_top + bullet_d),
+            fill=accent_color,
+        )
+
+        if badge_text is not None:
+            by1 = cursor_y + max(0, (line_height - badge_h) // 2)
+            draw.rounded_rectangle(
+                (bx1, by1, bx1 + badge_w, by1 + badge_h),
+                radius=max(4, int(6 * scale)),
+                fill=(38, 34, 24),
+                outline=(88, 70, 36),
+                width=max(1, int(1.2 * scale)),
+            )
+            draw.text(
+                (bx1 + badge_pad_x, by1 + badge_pad_y - int(1 * scale)),
+                badge_text,
+                font=mono_font,
+                fill=accent_color,
+            )
+
+        text_color = (182, 190, 204) if is_completed else (234, 238, 245)
+        for line_idx, line in enumerate(wrapped):
+            ly = cursor_y + line_idx * line_height
+            draw.text((text_x, ly), line, font=item_font, fill=text_color)
+
+        cursor_y += len(wrapped) * line_height + row_gap
+
+
+def render_todo_image(
+    pending: Sequence[TaskItem],
+    completed: Sequence[TaskItem],
+    pixel_size: tuple[int, int],
+    output_path: Path,
+    long_term: Sequence[Mapping[str, str]] = (),
+) -> Path:
+    """Render active, completed, and long-term tasks into an image of exact pixel_size and save it."""
+    width, height = pixel_size
+    img = Image.new("RGB", (width, height), (0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    scale = min(width, height) / 1080.0
+    scale = max(0.35, min(scale, 2.5))
+
+    margin_x = max(24, int(width * 0.055))
+    margin_top = max(24, int(height * 0.055))
+    margin_bottom = max(36, int(height * 0.075))  # Extra breathing room for Windows taskbar
+    gap = max(16, int(28 * scale))
+
+    header_font = _load_font(max(20, int(42 * scale)), bold=True)
+    sub_font = _load_font(max(12, int(20 * scale)), bold=False)
+
+    # Header
+    draw.text((margin_x, margin_top), "To-Do List", font=header_font, fill=(246, 248, 252))
+    now = datetime.now()
+    date_str = now.strftime("%A, %b %d, %Y")
+    time_str = now.strftime("%I:%M %p").lstrip("0")
+    subtitle = f"{date_str}  •  {time_str}"
+    hb = draw.textbbox((margin_x, margin_top), "To-Do List", font=header_font)
+    sub_y = hb[3] + max(6, int(10 * scale))
+    draw.text((margin_x, sub_y), subtitle, font=sub_font, fill=(148, 160, 180))
+    sb = draw.textbbox((margin_x, sub_y), subtitle, font=sub_font)
+
+    content_top = sb[3] + max(16, int(28 * scale))
+    content_bottom = height - margin_bottom
+    content_left = margin_x
+    content_right = width - margin_x
+
+    active_texts = [get_task_text(item) for item in pending]
+    completed_texts = [get_task_text(item) for item in completed]
+    sorted_long_term = sort_long_term_tasks([dict(item) for item in long_term])
+    long_term_items: list[tuple[str, str]] = [
+        (format_fixed_date(item.get("date", "TBD")), item.get("task", ""))
+        for item in sorted_long_term
+    ]
+
+    # Landscape (3 columns) vs Portrait/Square (3 stacked rows)
+    if width >= height * 1.15:
+        col_w = (content_right - content_left - 2 * gap) // 3
+        box_1 = (content_left, content_top, content_left + col_w, content_bottom)
+        box_2 = (box_1[2] + gap, content_top, box_1[2] + gap + col_w, content_bottom)
+        box_3 = (box_2[2] + gap, content_top, content_right, content_bottom)
+    else:
+        row_h = (content_bottom - content_top - 2 * gap) // 3
+        box_1 = (content_left, content_top, content_right, content_top + row_h)
+        box_2 = (content_left, box_1[3] + gap, content_right, box_1[3] + gap + row_h)
+        box_3 = (content_left, box_2[3] + gap, content_right, content_bottom)
+
+    _draw_task_panel(draw, box_1, "Active Tasks", active_texts, (88, 166, 255), False, scale)
+    _draw_task_panel(draw, box_2, "Completed Tasks", completed_texts, (63, 185, 118), True, scale)
+    _draw_task_panel(
+        draw,
+        box_3,
+        "Long-Term Tasks",
+        long_term_items,
+        (245, 179, 66),
+        False,
+        scale,
+        empty_msg="No long-term tasks yet.",
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    save_kwargs = {}
+    if output_path.suffix.lower() in (".jpg", ".jpeg"):
+        save_kwargs["quality"] = 95
+    img.save(str(output_path), **save_kwargs)
+    return output_path
+
+
+def set_windows_wallpaper(image_path: Path) -> None:
+    """Set the Windows desktop wallpaper to image_path."""
+    abs_path = str(image_path.resolve())
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f"Wallpaper image not found: {abs_path}")
+
+    ok = ctypes.windll.user32.SystemParametersInfoW(
+        SPI_SETDESKWALLPAPER,
+        0,
+        abs_path,
+        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+    )
+    if not ok:
+        raise OSError(f"Windows SystemParametersInfoW failed when setting wallpaper to {abs_path}")

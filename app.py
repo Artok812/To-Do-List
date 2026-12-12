@@ -1,0 +1,460 @@
+"""Modern desktop To-Do List app using pywebview, JSON storage, and Windows wallpaper export."""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+from pathlib import Path
+import sys
+from typing import Any
+import webview
+
+from embedded_assets import APP_ICON_B64, UI_HTML
+from storage import (
+    DEFAULT_ASPECT_RATIO,
+    TaskItem,
+    compute_aspect_ratio_info,
+    get_config_dir,
+    get_default_data_path,
+    get_default_image_dir,
+    get_task_hidden_date,
+    get_task_text,
+    load_app_config,
+    load_todo_data,
+    resolve_export_pixel_size,
+    save_app_config,
+    save_todo_data,
+    sort_long_term_tasks,
+    with_task_text,
+)
+from wallpaper import render_todo_image, set_windows_wallpaper
+
+
+APP_TITLE = "To-Do List & Wallpaper"
+WM_SETICON = 0x0080
+ICON_SMALL = 0
+ICON_BIG = 1
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+
+
+def resource_path(relative_path: str) -> Path:
+    """Resolve a resource path whether running from source or a PyInstaller bundle."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / relative_path
+
+
+def _load_ui_html() -> str:
+    """Load ui/index.html from disk when available, falling back to embedded HTML."""
+    ui_path = resource_path("ui/index.html")
+    if ui_path.exists():
+        return ui_path.read_text(encoding="utf-8")
+    return UI_HTML
+
+
+def _ensure_icon_path() -> Path:
+    """Return path to app_icon.ico on disk, materializing from embedded bytes if needed."""
+    bundled = resource_path("app_icon.ico")
+    if bundled.exists():
+        return bundled
+    cached = get_config_dir() / "app_icon.ico"
+    if not cached.exists():
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(base64.b64decode(APP_ICON_B64))
+    return cached
+
+
+def _apply_window_chrome(window: webview.Window, icon_path: Path) -> None:
+    """Enable Windows dark titlebar and set window/taskbar icons explicitly."""
+    try:
+        hwnd = int(str(window.native.Handle)) if window.native else ctypes.windll.user32.FindWindowW(None, APP_TITLE)
+        if not hwnd:
+            return
+        dark = ctypes.c_int(1)
+        res = ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        if res != 0:
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+
+        if icon_path.exists():
+            icon_str = str(icon_path)
+            big = ctypes.windll.user32.LoadImageW(0, icon_str, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+            small = ctypes.windll.user32.LoadImageW(0, icon_str, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            if big:
+                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, big)
+            if small:
+                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small)
+    except Exception:
+        pass
+
+
+class TodoApi:
+    """Python API exposed to the pywebview frontend."""
+
+    def __init__(self) -> None:
+        self.window: webview.Window | None = None
+        self.config_data: dict[str, Any] = load_app_config()
+        self.pending_tasks: list[TaskItem] = []
+        self.completed_tasks: list[TaskItem] = []
+        self.long_term_tasks: list[dict[str, str]] = []
+        self.aspect_ratio: dict[str, Any] = dict(DEFAULT_ASPECT_RATIO)
+
+        remembered_json = str(self.config_data.get("last_json_path", "")).strip()
+        if remembered_json:
+            self.data_path = Path(remembered_json)
+        else:
+            self.data_path = get_default_data_path()
+            self.config_data["last_json_path"] = str(self.data_path)
+            save_app_config(self.config_data)
+
+        remembered_img_dir = str(self.config_data.get("last_image_dir", "")).strip()
+        self.image_dir = Path(remembered_img_dir) if remembered_img_dir else get_default_image_dir()
+        self.image_name = str(self.config_data.get("last_image_name", "todo_wallpaper.png")).strip() or "todo_wallpaper.png"
+
+        self._load_active_json(create_if_missing=True)
+
+    def attach_window(self, window: webview.Window) -> None:
+        self.window = window
+
+    def _remember_paths(self) -> None:
+        self.config_data["last_json_path"] = str(self.data_path)
+        self.config_data["last_image_dir"] = str(self.image_dir)
+        self.config_data["last_image_name"] = self.image_name
+        save_app_config(self.config_data)
+
+    def _state(self, status: str = "", status_color: str = "#3b82f6") -> dict[str, Any]:
+        self.long_term_tasks = sort_long_term_tasks(self.long_term_tasks)
+        return {
+            "data_path": str(self.data_path),
+            "image_path": str(self.image_dir / self.image_name),
+            "width": self.aspect_ratio["width"],
+            "height": self.aspect_ratio["height"],
+            "unit": self.aspect_ratio["unit"],
+            "keep_image": bool(self.config_data.get("keep_image", False)),
+            "pending": [
+                {"text": get_task_text(item), "has_hidden_date": bool(get_task_hidden_date(item))}
+                for item in self.pending_tasks
+            ],
+            "completed": [
+                {"text": get_task_text(item), "has_hidden_date": bool(get_task_hidden_date(item))}
+                for item in self.completed_tasks
+            ],
+            "long_term": list(self.long_term_tasks),
+            "status": status,
+            "status_color": status_color,
+        }
+
+    def _load_active_json(self, create_if_missing: bool = False) -> str:
+        if self.data_path.exists():
+            loaded = load_todo_data(self.data_path)
+            self.pending_tasks = loaded["pending"]
+            self.completed_tasks = loaded["completed"]
+            self.long_term_tasks = sort_long_term_tasks(loaded.get("long_term", []))
+            self.aspect_ratio = loaded["aspect_ratio"]
+            self._remember_paths()
+            return (
+                f"Loaded {len(self.pending_tasks)} active, {len(self.completed_tasks)} completed, "
+                f"{len(self.long_term_tasks)} long-term from {self.data_path.name}"
+            )
+        if create_if_missing:
+            self._save_json_now()
+            return f"Initialized new JSON at {self.data_path}"
+        return "JSON file not found."
+
+    def _save_json_now(self) -> bool:
+        try:
+            save_todo_data(
+                self.data_path,
+                self.pending_tasks,
+                self.completed_tasks,
+                self.aspect_ratio,
+                long_term=self.long_term_tasks,
+            )
+            self._remember_paths()
+        except Exception:
+            return False
+        return True
+
+    def _export_current_wallpaper(self) -> str:
+        w = float(self.aspect_ratio["width"])
+        h = float(self.aspect_ratio["height"])
+        u = str(self.aspect_ratio["unit"])
+        px_size = resolve_export_pixel_size(w, h, u)
+        keep_image = bool(self.config_data.get("keep_image", False))
+        if self.config_data.get("image_path_picked", False):
+            target_path = self.image_dir / self.image_name
+        else:
+            target_path = get_config_dir() / self.image_name
+
+        saved_path = render_todo_image(
+            pending=self.pending_tasks,
+            completed=self.completed_tasks,
+            pixel_size=px_size,
+            output_path=target_path,
+            long_term=self.long_term_tasks,
+        )
+        set_windows_wallpaper(saved_path)
+        if keep_image:
+            self._remember_paths()
+            return f"Exported ({px_size[0]}×{px_size[1]} px) & set wallpaper: {saved_path}"
+
+        saved_path.unlink(missing_ok=True)
+        self._remember_paths()
+        return f"Set wallpaper ({px_size[0]}×{px_size[1]} px); temporary image deleted"
+
+    def get_initial_state(self) -> dict[str, Any]:
+        return self._state(
+            f"Loaded {len(self.pending_tasks)} active, {len(self.completed_tasks)} completed, "
+            f"{len(self.long_term_tasks)} long-term from {self.data_path.name}",
+            "#3b82f6",
+        )
+
+    def pick_json(self) -> dict[str, Any]:
+        if not self.window:
+            return self._state()
+        initial_dir = str(self.data_path.parent) if self.data_path.parent.exists() else str(Path.home())
+        result = self.window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            directory=initial_dir,
+            file_types=("JSON files (*.json)", "All files (*.*)"),
+        )
+        if not result:
+            return self._state()
+        self.data_path = Path(result[0])
+        msg = self._load_active_json(create_if_missing=False)
+        return self._state(msg, "#3b82f6")
+
+    def new_json(self) -> dict[str, Any]:
+        if not self.window:
+            return self._state()
+        initial_dir = str(self.data_path.parent) if self.data_path.parent.exists() else str(Path.home())
+        result = self.window.create_file_dialog(
+            webview.FileDialog.SAVE,
+            directory=initial_dir,
+            save_filename="todos.json",
+            file_types=("JSON files (*.json)",),
+        )
+        if not result:
+            return self._state()
+        chosen = result[0] if isinstance(result, (list, tuple)) else result
+        self.data_path = Path(chosen)
+        self.pending_tasks = []
+        self.completed_tasks = []
+        self.long_term_tasks = []
+        self._save_json_now()
+        return self._state(f"Created new JSON: {self.data_path}", "#3b82f6")
+
+    def pick_image_path(self) -> dict[str, Any]:
+        if not self.window:
+            return self._state()
+        initial_dir = str(self.image_dir) if self.image_dir.exists() else str(get_default_image_dir())
+        result = self.window.create_file_dialog(
+            webview.FileDialog.SAVE,
+            directory=initial_dir,
+            save_filename=self.image_name,
+            file_types=("PNG Image (*.png)", "JPEG Image (*.jpg;*.jpeg)", "Bitmap Image (*.bmp)"),
+        )
+        if not result:
+            return self._state()
+        chosen = Path(result[0] if isinstance(result, (list, tuple)) else result)
+        self.image_dir = chosen.parent
+        self.image_name = chosen.name
+        self.config_data["image_path_picked"] = True
+        self._remember_paths()
+        return self._state(f"Image save location set to {chosen}", "#3b82f6")
+
+    def pick_image_folder(self) -> dict[str, Any]:
+        if not self.window:
+            return self._state()
+        initial_dir = str(self.image_dir) if self.image_dir.exists() else str(get_default_image_dir())
+        result = self.window.create_file_dialog(
+            webview.FileDialog.FOLDER,
+            directory=initial_dir,
+        )
+        if not result:
+            return self._state()
+        chosen = Path(result[0] if isinstance(result, (list, tuple)) else result)
+        self.image_dir = chosen
+        self.config_data["image_path_picked"] = True
+        self._remember_paths()
+        return self._state(f"Image folder set to {self.image_dir}", "#3b82f6")
+
+    def _set_aspect_ratio_from_inputs(self, width: Any, height: Any, unit: str) -> None:
+        w = float(str(width).strip())
+        h = float(str(height).strip())
+        self.aspect_ratio = compute_aspect_ratio_info(w, h, str(unit).strip())
+
+    def save_aspect_ratio(self, width: Any, height: Any, unit: str) -> dict[str, Any]:
+        try:
+            self._set_aspect_ratio_from_inputs(width, height, unit)
+        except ValueError as exc:
+            return self._state(f"Invalid dimensions: {exc}", "#ef4444")
+        self._save_json_now()
+        ar = self.aspect_ratio
+        return self._state(f"Saved aspect ratio ({ar['width']} × {ar['height']} {ar['unit']}, {ar['label']})", "#3b82f6")
+
+    def set_keep_image(self, enabled: bool) -> dict[str, Any]:
+        self.config_data["keep_image"] = bool(enabled)
+        self._remember_paths()
+        return {"ok": True}
+
+    def export_wallpaper(self, width: Any, height: Any, unit: str) -> dict[str, Any]:
+        try:
+            self._set_aspect_ratio_from_inputs(width, height, unit)
+        except ValueError as exc:
+            return self._state(f"Invalid dimensions: {exc}", "#ef4444")
+
+        if self.config_data.get("keep_image", False) and not self.config_data.get("image_path_picked", False):
+            self.pick_image_path()
+            if not self.config_data.get("image_path_picked", False):
+                return self._state("Export cancelled.", "#8b94a5")
+
+        self._save_json_now()
+        try:
+            msg = self._export_current_wallpaper()
+            return self._state(msg, "#22c55e")
+        except Exception as exc:
+            return self._state(f"Wallpaper error: {exc}", "#ef4444")
+
+    def add_active_task(self, text: str) -> dict[str, Any]:
+        clean = text.strip()
+        if not clean:
+            return self._state()
+        self.pending_tasks.append(clean)
+        self._save_json_now()
+        return self._state(f"Added task: {clean}", "#3b82f6")
+
+    def complete_active_task(self, idx: int) -> dict[str, Any]:
+        if not (0 <= idx < len(self.pending_tasks)):
+            return self._state()
+        item = self.pending_tasks.pop(idx)
+        self.completed_tasks.append(item)
+        self._save_json_now()
+        return self._state(f"Completed: {get_task_text(item)}", "#22c55e")
+
+    def edit_active_task(self, idx: int, new_text: str) -> dict[str, Any]:
+        clean = new_text.strip()
+        if not clean or not (0 <= idx < len(self.pending_tasks)):
+            return self._state()
+        self.pending_tasks[idx] = with_task_text(self.pending_tasks[idx], clean)
+        self._save_json_now()
+        return self._state(f"Updated task: {clean}", "#3b82f6")
+
+    def reorder_active_task(self, from_idx: int, to_idx: int) -> dict[str, Any]:
+        src = int(from_idx)
+        dst = int(to_idx)
+        n = len(self.pending_tasks)
+        if not (0 <= src < n and 0 <= dst < n) or src == dst:
+            return self._state()
+        item = self.pending_tasks.pop(src)
+        self.pending_tasks.insert(dst, item)
+        self._save_json_now()
+        return self._state(f"Reordered: {get_task_text(item)}", "#3b82f6")
+
+    def move_active_to_long_term(self, idx: int, chosen_date: str) -> dict[str, Any]:
+        if not (0 <= idx < len(self.pending_tasks)):
+            return self._state()
+        item = self.pending_tasks.pop(idx)
+        task_text = get_task_text(item)
+        saved_date = get_task_hidden_date(item)
+        final_date = saved_date or (chosen_date.strip() or "TBD")
+        self.long_term_tasks.append({"task": task_text, "date": final_date})
+        self._save_json_now()
+        verb = "Reverted" if saved_date else "Moved"
+        return self._state(f"{verb} to long-term [{final_date}]: {task_text}", "#f59e0b")
+
+    def delete_active_task(self, idx: int) -> dict[str, Any]:
+        if not (0 <= idx < len(self.pending_tasks)):
+            return self._state()
+        removed = self.pending_tasks.pop(idx)
+        self._save_json_now()
+        return self._state(f"Deleted task: {get_task_text(removed)}", "#ef4444")
+
+    def revert_completed_to_active(self, idx: int) -> dict[str, Any]:
+        if not (0 <= idx < len(self.completed_tasks)):
+            return self._state()
+        item = self.completed_tasks.pop(idx)
+        self.pending_tasks.append(item)
+        self._save_json_now()
+        return self._state(f"Reverted to active: {get_task_text(item)}", "#3b82f6")
+
+    def delete_completed_task(self, idx: int) -> dict[str, Any]:
+        if not (0 <= idx < len(self.completed_tasks)):
+            return self._state()
+        removed = self.completed_tasks.pop(idx)
+        self._save_json_now()
+        return self._state(f"Deleted completed task: {get_task_text(removed)}", "#ef4444")
+
+    def add_long_term_task(self, text: str, date_str: str) -> dict[str, Any]:
+        clean = text.strip()
+        if not clean:
+            return self._state()
+        final_date = date_str.strip() or "TBD"
+        self.long_term_tasks.append({"task": clean, "date": final_date})
+        self._save_json_now()
+        return self._state(f"Added long-term task [{final_date}]: {clean}", "#f59e0b")
+
+    def complete_long_term_task(self, idx: int) -> dict[str, Any]:
+        if not (0 <= idx < len(self.long_term_tasks)):
+            return self._state()
+        entry = self.long_term_tasks.pop(idx)
+        task_text = entry.get("task", "")
+        task_date = entry.get("date", "TBD")
+        if task_text:
+            self.completed_tasks.append({"task": task_text, "date": task_date})
+        self._save_json_now()
+        return self._state(f"Completed long-term task: {task_text}", "#22c55e")
+
+    def move_long_term_to_active(self, idx: int) -> dict[str, Any]:
+        if not (0 <= idx < len(self.long_term_tasks)):
+            return self._state()
+        entry = self.long_term_tasks.pop(idx)
+        task_text = entry.get("task", "")
+        task_date = entry.get("date", "TBD")
+        if task_text:
+            self.pending_tasks.append({"task": task_text, "date": task_date})
+        self._save_json_now()
+        return self._state(f"Moved to active (date kept in JSON): {task_text}", "#3b82f6")
+
+    def edit_long_term_task(self, idx: int, new_text: str, new_date: str) -> dict[str, Any]:
+        clean = new_text.strip()
+        if not clean or not (0 <= idx < len(self.long_term_tasks)):
+            return self._state()
+        final_date = new_date.strip() or "TBD"
+        self.long_term_tasks[idx] = {"task": clean, "date": final_date}
+        self._save_json_now()
+        return self._state(f"Updated long-term task [{final_date}]: {clean}", "#f59e0b")
+
+    def delete_long_term_task(self, idx: int) -> dict[str, Any]:
+        if not (0 <= idx < len(self.long_term_tasks)):
+            return self._state()
+        removed = self.long_term_tasks.pop(idx)
+        self._save_json_now()
+        return self._state(f"Deleted long-term task: {removed.get('task', '')}", "#ef4444")
+
+
+def main() -> None:
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("artok.todo.wallpaper.app")
+    except Exception:
+        pass
+
+    api = TodoApi()
+    icon_path = _ensure_icon_path()
+
+    window = webview.create_window(
+        APP_TITLE,
+        html=_load_ui_html(),
+        js_api=api,
+        width=1240,
+        height=760,
+        min_size=(980, 620),
+        background_color="#0b0d11",
+    )
+    api.attach_window(window)
+    window.events.shown += lambda: _apply_window_chrome(window, icon_path)
+
+    webview.start(icon=str(icon_path) if icon_path.exists() else None)
+
+
+if __name__ == "__main__":
+    main()
