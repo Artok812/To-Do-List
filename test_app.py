@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,10 +10,15 @@ from PIL import Image
 
 from storage import (
     compute_aspect_ratio_info,
+    filter_completed_today,
     format_fixed_date,
     get_long_term_sort_key,
+    get_task_completed_timestamp,
     get_task_hidden_date,
     get_task_text,
+    get_task_timestamp,
+    get_timestamp_date,
+    is_completed_today,
     load_app_config,
     load_todo_data,
     resolve_export_pixel_size,
@@ -121,8 +126,8 @@ class TodoWallpaperTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_dir = Path(tmp)
                 api = app_mod.TodoApi()
-                api.data_path = tmp_dir / "tasks.json"
-                api.image_dir = tmp_dir
+                api._data_path = tmp_dir / "tasks.json"
+                api._image_dir = tmp_dir
                 api.image_name = "out.png"
                 api.config_data["image_path_picked"] = True
                 api.config_data["keep_image"] = False
@@ -149,7 +154,7 @@ class TodoWallpaperTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 api = app_mod.TodoApi()
-                api.data_path = Path(tmp) / "tasks.json"
+                api._data_path = Path(tmp) / "tasks.json"
                 api.pending_tasks = [
                     "First",
                     {"task": "Second", "date": "Q2 2027"},
@@ -162,7 +167,7 @@ class TodoWallpaperTests(unittest.TestCase):
                 )
                 self.assertEqual(get_task_hidden_date(api.pending_tasks[0]), "Q2 2027")
 
-                loaded = load_todo_data(api.data_path)
+                loaded = load_todo_data(api._data_path)
                 self.assertEqual(
                     [get_task_text(t) for t in loaded["pending"]],
                     ["Second", "Third", "First"],
@@ -199,6 +204,119 @@ class TodoWallpaperTests(unittest.TestCase):
             render_todo_image(pending, completed, (1080, 1920), out_portrait, long_term=long_term)
             with Image.open(out_portrait) as im:
                 self.assertEqual(im.size, (1080, 1920))
+
+    def test_timestamps_and_completed_archive_filtering(self) -> None:
+        import os
+        import app as app_mod
+
+        today = date.today()
+        yesterday = today - timedelta(days=1)
+        today_ts = f"{today.isoformat()}T09:15:30"
+        yesterday_ts = f"{yesterday.isoformat()}T18:45:00"
+
+        # Timestamp parsing helpers
+        self.assertEqual(get_timestamp_date(today_ts), today)
+        self.assertEqual(get_timestamp_date(yesterday_ts), yesterday)
+        self.assertEqual(get_timestamp_date(today.isoformat()), today)
+        self.assertEqual(get_timestamp_date("2026-12-21T00:00:00+05:30"), date(2026, 12, 21))
+        self.assertIsNone(get_timestamp_date(None))
+        self.assertIsNone(get_timestamp_date(""))
+        self.assertIsNone(get_timestamp_date("not-a-date"))
+
+        # Only tasks completed today pass filter
+        archive = [
+            "Legacy task without timestamp",
+            {"task": "Yesterday task", "created_at": yesterday_ts, "completed_at": yesterday_ts},
+            {"task": "Today task", "created_at": yesterday_ts, "completed_at": today_ts},
+        ]
+        self.assertFalse(is_completed_today(archive[0], today=today))
+        self.assertFalse(is_completed_today(archive[1], today=today))
+        self.assertTrue(is_completed_today(archive[2], today=today))
+        self.assertEqual([get_task_text(i) for i in filter_completed_today(archive, today=today)], ["Today task"])
+
+        cfg = Path(os.getenv("APPDATA", "")) / "ToDoWallpaper" / "config.json"
+        orig = cfg.read_text(encoding="utf-8") if cfg.exists() else None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                api = app_mod.TodoApi()
+                api._data_path = Path(tmp) / "archive_todos.json"
+                api.pending_tasks = []
+                api.completed_tasks = list(archive)
+                api.long_term_tasks = []
+
+                # Adding active task records created_at in JSON without exposing it to UI
+                st = api.add_active_task("Write tests")
+                self.assertNotIn("created_at", st["pending"][0])
+                self.assertNotIn("completed_at", st["pending"][0])
+                created_at = get_task_timestamp(api.pending_tasks[0])
+                self.assertIsNotNone(created_at)
+
+                # Editing active task preserves created_at
+                api.edit_active_task(0, "Write unit tests")
+                self.assertEqual(get_task_timestamp(api.pending_tasks[0]), created_at)
+
+                # Completing active task adds completed_at and preserves created_at
+                st = api.complete_active_task(0)
+                completed_item = api.completed_tasks[-1]
+                self.assertEqual(get_task_timestamp(completed_item), created_at)
+                completed_at = get_task_completed_timestamp(completed_item)
+                self.assertIsNotNone(completed_at)
+                self.assertEqual(get_timestamp_date(completed_at), today)
+
+                # UI state shows ONLY today's completed tasks with real archive indices
+                self.assertEqual([c["text"] for c in st["completed"]], ["Today task", "Write unit tests"])
+                self.assertEqual([c["index"] for c in st["completed"]], [2, 3])
+                self.assertNotIn("created_at", st["completed"][0])
+                self.assertNotIn("completed_at", st["completed"][0])
+
+                # Reverting using real archive index drops completed_at and keeps created_at & archived tasks intact
+                st = api.revert_completed_to_active(st["completed"][1]["index"])
+                self.assertEqual(len(api.completed_tasks), 3)
+                self.assertEqual(get_task_text(api.pending_tasks[0]), "Write unit tests")
+                self.assertEqual(get_task_timestamp(api.pending_tasks[0]), created_at)
+                self.assertIsNone(get_task_completed_timestamp(api.pending_tasks[0]))
+                self.assertEqual([c["text"] for c in st["completed"]], ["Today task"])
+
+                # Deleting visible completed task removes only that task, preserving earlier archive
+                st = api.delete_completed_task(st["completed"][0]["index"])
+                self.assertEqual([get_task_text(i) for i in api.completed_tasks], [
+                    "Legacy task without timestamp",
+                    "Yesterday task",
+                ])
+                self.assertEqual(st["completed"], [])
+
+                # Long-term add -> edit -> move to active -> move back -> complete preserves created_at & date
+                api.add_long_term_task("Ship v2", "Q2 2027")
+                lt_created = get_task_timestamp(api.long_term_tasks[0])
+                self.assertIsNotNone(lt_created)
+                api.edit_long_term_task(0, "Ship v2.0", "Q3 2027")
+                self.assertEqual(get_task_timestamp(api.long_term_tasks[0]), lt_created)
+                api.move_long_term_to_active(0)
+                moved_active = api.pending_tasks[-1]
+                self.assertEqual(get_task_timestamp(moved_active), lt_created)
+                self.assertEqual(get_task_hidden_date(moved_active), "Q3 2027")
+                api.move_active_to_long_term(len(api.pending_tasks) - 1, "")
+                self.assertEqual(get_task_timestamp(api.long_term_tasks[0]), lt_created)
+                self.assertEqual(api.long_term_tasks[0]["date"], "Q3 2027")
+                api.complete_long_term_task(0)
+                done_lt = api.completed_tasks[-1]
+                self.assertEqual(get_task_timestamp(done_lt), lt_created)
+                self.assertEqual(get_task_hidden_date(done_lt), "Q3 2027")
+                self.assertIsNotNone(get_task_completed_timestamp(done_lt))
+
+                # JSON reload preserves full archive and all timestamps
+                loaded = load_todo_data(api._data_path)
+                self.assertEqual(len(loaded["completed"]), 3)
+                self.assertEqual(get_task_timestamp(loaded["completed"][2]), lt_created)
+                self.assertEqual(get_task_completed_timestamp(loaded["completed"][2]), get_task_completed_timestamp(done_lt))
+                self.assertEqual(get_task_hidden_date(loaded["completed"][2]), "Q3 2027")
+
+                # Reload status reports archived count clearly
+                status_msg = api._load_active_json()
+                self.assertIn("1 completed (2 archived)", status_msg)
+        finally:
+            if orig is not None:
+                cfg.write_text(orig, encoding="utf-8")
 
     def test_set_wallpaper_missing_file_raises(self) -> None:
         with self.assertRaises(FileNotFoundError):

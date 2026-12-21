@@ -1104,8 +1104,8 @@
         <div class="task-row completed">
           <span class="task-text">${escapeHtml(item.text)}</span>
           <div class="row-actions">
-            <button class="icon-btn revert" title="Revert to Active" onclick="revertCompleted(${idx})">${SVG_RESTORE}</button>
-            <button class="icon-btn delete" title="Delete" onclick="deleteCompleted(${idx})">${SVG_DELETE}</button>
+            <button class="icon-btn revert" title="Revert to Active" onclick="revertCompleted(${item.index ?? idx})">${SVG_RESTORE}</button>
+            <button class="icon-btn delete" title="Delete" onclick="deleteCompleted(${item.index ?? idx})">${SVG_DELETE}</button>
           </div>
         </div>
       `).join("") : `<div class="empty-state">No completed tasks.</div>`;

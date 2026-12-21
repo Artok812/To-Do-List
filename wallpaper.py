@@ -10,7 +10,7 @@ from typing import Mapping, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
-from storage import TaskItem, format_fixed_date, get_task_text, sort_long_term_tasks
+from storage import TaskItem, filter_completed_today, format_fixed_date, get_task_text, sort_long_term_tasks
 
 
 SPI_SETDESKWALLPAPER = 20
@@ -276,7 +276,7 @@ def render_todo_image(
     content_right = width - margin_x
 
     active_texts = [get_task_text(item) for item in pending]
-    completed_texts = [get_task_text(item) for item in completed]
+    completed_texts = [get_task_text(item) for item in filter_completed_today(completed)]
     sorted_long_term = sort_long_term_tasks([dict(item) for item in long_term])
     long_term_items: list[tuple[str, str]] = [
         (format_fixed_date(item.get("date", "TBD")), item.get("task", ""))

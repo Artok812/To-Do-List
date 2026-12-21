@@ -196,6 +196,28 @@ _PRECISE_DATE_FORMATS = (
 )
 
 
+def get_current_timestamp() -> str:
+    """Return the current local timestamp in ISO-8601 format (seconds precision)."""
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def get_timestamp_date(timestamp: str | None) -> date | None:
+    """Parse a stored timestamp string into a local date, or return None if invalid."""
+    if not timestamp:
+        return None
+    text = str(timestamp).strip()
+    if not text:
+        return None
+    iso_text = f"{text[:-1]}+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+        if parsed.tzinfo is not None:
+            return parsed.astimezone().date()
+        return parsed.date()
+    except ValueError:
+        return _parse_precise_date(text)
+
+
 def get_task_text(item: TaskItem) -> str:
     """Return the visible task text for a pending or completed item."""
     if isinstance(item, dict):
@@ -211,11 +233,87 @@ def get_task_hidden_date(item: TaskItem) -> str | None:
     return None
 
 
+def get_task_timestamp(item: TaskItem) -> str | None:
+    """Return the creation timestamp on a task item, if recorded."""
+    if isinstance(item, dict):
+        val = str(item.get("created_at", "")).strip()
+        return val or None
+    return None
+
+
+def get_task_completed_timestamp(item: TaskItem) -> str | None:
+    """Return the completion timestamp on a task item, if recorded."""
+    if isinstance(item, dict):
+        val = str(item.get("completed_at", "")).strip()
+        return val or None
+    return None
+
+
+def is_completed_today(item: TaskItem, today: date | None = None) -> bool:
+    """Return True only when the task has a completed_at timestamp matching today."""
+    completed_date = get_timestamp_date(get_task_completed_timestamp(item))
+    if completed_date is None:
+        return False
+    return completed_date == (today or date.today())
+
+
+def filter_completed_today(items: Sequence[TaskItem], today: date | None = None) -> list[TaskItem]:
+    """Return only completed tasks whose completed_at timestamp is on the given date."""
+    target = today or date.today()
+    return [item for item in items if is_completed_today(item, today=target)]
+
+
+def make_task_item(
+    text: str,
+    *,
+    date_str: str | None = None,
+    created_at: str | None = None,
+    completed_at: str | None = None,
+) -> TaskItem:
+    """Build a task entry dict when metadata is present, else a plain string."""
+    clean_text = str(text)
+    clean_date = str(date_str).strip() if date_str else ""
+    clean_created = str(created_at).strip() if created_at else ""
+    clean_completed = str(completed_at).strip() if completed_at else ""
+    if not (clean_date or clean_created or clean_completed):
+        return clean_text
+    entry: dict[str, str] = {"task": clean_text}
+    if clean_date:
+        entry["date"] = clean_date
+    if clean_created:
+        entry["created_at"] = clean_created
+    if clean_completed:
+        entry["completed_at"] = clean_completed
+    return entry
+
+
 def with_task_text(item: TaskItem, new_text: str) -> TaskItem:
-    """Return an updated item preserving any hidden long-term date."""
-    if isinstance(item, dict) and item.get("date"):
-        return {"task": new_text, "date": str(item["date"])}
-    return new_text
+    """Return an updated item preserving any hidden date and timestamps."""
+    return make_task_item(
+        new_text,
+        date_str=get_task_hidden_date(item),
+        created_at=get_task_timestamp(item),
+        completed_at=get_task_completed_timestamp(item),
+    )
+
+
+def with_task_completed(item: TaskItem, completed_at: str | None = None) -> TaskItem:
+    """Return an item marked completed with a completed_at timestamp, preserving metadata."""
+    return make_task_item(
+        get_task_text(item),
+        date_str=get_task_hidden_date(item),
+        created_at=get_task_timestamp(item),
+        completed_at=completed_at or get_current_timestamp(),
+    )
+
+
+def without_task_completed(item: TaskItem) -> TaskItem:
+    """Return an item reverted from completed, dropping completed_at while keeping other metadata."""
+    return make_task_item(
+        get_task_text(item),
+        date_str=get_task_hidden_date(item),
+        created_at=get_task_timestamp(item),
+    )
 
 
 def _parse_precise_date(text: str) -> date | None:
@@ -356,12 +454,15 @@ def load_todo_data(json_path: Path) -> dict[str, Any]:
         for item in raw_list:
             if isinstance(item, dict):
                 task_text = str(item.get("task", "")).strip()
-                hidden_date = str(item.get("date", "")).strip()
                 if task_text:
-                    if hidden_date:
-                        parsed.append({"task": task_text, "date": hidden_date})
-                    else:
-                        parsed.append(task_text)
+                    parsed.append(
+                        make_task_item(
+                            task_text,
+                            date_str=str(item.get("date", "")).strip() or None,
+                            created_at=str(item.get("created_at", "")).strip() or None,
+                            completed_at=str(item.get("completed_at", "")).strip() or None,
+                        )
+                    )
             elif item is not None:
                 text = str(item).strip()
                 if text:
@@ -377,8 +478,12 @@ def load_todo_data(json_path: Path) -> dict[str, Any]:
             if isinstance(item, dict):
                 task_text = str(item.get("task", "")).strip()
                 date_text = str(item.get("date", "TBD")).strip() or "TBD"
+                created_at = str(item.get("created_at", "")).strip()
                 if task_text:
-                    parsed_long_term.append({"task": task_text, "date": date_text})
+                    entry = {"task": task_text, "date": date_text}
+                    if created_at:
+                        entry["created_at"] = created_at
+                    parsed_long_term.append(entry)
             elif isinstance(item, str) and item.strip():
                 parsed_long_term.append({"task": item.strip(), "date": "TBD"})
     data["long_term"] = parsed_long_term
@@ -407,17 +512,24 @@ def save_todo_data(
     json_path.parent.mkdir(parents=True, exist_ok=True)
 
     def _serialize_item(item: TaskItem) -> TaskItem:
-        if isinstance(item, dict) and item.get("date"):
-            return {"task": str(item.get("task", "")), "date": str(item["date"])}
-        return get_task_text(item)
+        return make_task_item(
+            get_task_text(item),
+            date_str=get_task_hidden_date(item),
+            created_at=get_task_timestamp(item),
+            completed_at=get_task_completed_timestamp(item),
+        )
+
+    def _serialize_long_term(item: dict[str, str]) -> dict[str, str]:
+        entry = {"task": str(item["task"]), "date": str(item.get("date", "TBD"))}
+        created_at = get_task_timestamp(item)
+        if created_at:
+            entry["created_at"] = created_at
+        return entry
 
     payload = {
         "pending": [_serialize_item(item) for item in pending],
         "completed": [_serialize_item(item) for item in completed],
-        "long_term": [
-            {"task": str(item["task"]), "date": str(item.get("date", "TBD"))}
-            for item in long_term
-        ],
+        "long_term": [_serialize_long_term(item) for item in long_term],
         "aspect_ratio": dict(aspect_ratio),
     }
     with json_path.open("w", encoding="utf-8") as f:

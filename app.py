@@ -15,17 +15,23 @@ from storage import (
     TaskItem,
     compute_aspect_ratio_info,
     get_config_dir,
+    get_current_timestamp,
     get_default_data_path,
     get_default_image_dir,
     get_task_hidden_date,
     get_task_text,
+    get_task_timestamp,
+    is_completed_today,
     load_app_config,
     load_todo_data,
+    make_task_item,
     resolve_export_pixel_size,
     save_app_config,
     save_todo_data,
     sort_long_term_tasks,
+    with_task_completed,
     with_task_text,
+    without_task_completed,
 )
 from wallpaper import render_todo_image, set_windows_wallpaper
 
@@ -91,7 +97,7 @@ class TodoApi:
     """Python API exposed to the pywebview frontend."""
 
     def __init__(self) -> None:
-        self.window: webview.Window | None = None
+        self._window: webview.Window | None = None
         self.config_data: dict[str, Any] = load_app_config()
         self.pending_tasks: list[TaskItem] = []
         self.completed_tasks: list[TaskItem] = []
@@ -100,32 +106,59 @@ class TodoApi:
 
         remembered_json = str(self.config_data.get("last_json_path", "")).strip()
         if remembered_json:
-            self.data_path = Path(remembered_json)
+            self._data_path = Path(remembered_json)
         else:
-            self.data_path = get_default_data_path()
-            self.config_data["last_json_path"] = str(self.data_path)
+            self._data_path = get_default_data_path()
+            self.config_data["last_json_path"] = str(self._data_path)
             save_app_config(self.config_data)
 
         remembered_img_dir = str(self.config_data.get("last_image_dir", "")).strip()
-        self.image_dir = Path(remembered_img_dir) if remembered_img_dir else get_default_image_dir()
+        self._image_dir = Path(remembered_img_dir) if remembered_img_dir else get_default_image_dir()
         self.image_name = str(self.config_data.get("last_image_name", "todo_wallpaper.png")).strip() or "todo_wallpaper.png"
 
         self._load_active_json(create_if_missing=True)
 
-    def attach_window(self, window: webview.Window) -> None:
-        self.window = window
+    def _attach_window(self, window: webview.Window) -> None:
+        self._window = window
 
     def _remember_paths(self) -> None:
-        self.config_data["last_json_path"] = str(self.data_path)
-        self.config_data["last_image_dir"] = str(self.image_dir)
+        self.config_data["last_json_path"] = str(self._data_path)
+        self.config_data["last_image_dir"] = str(self._image_dir)
         self.config_data["last_image_name"] = self.image_name
         save_app_config(self.config_data)
+
+    def _completed_today_entries(self) -> list[dict[str, Any]]:
+        """Return only today's completed tasks with their real archive index for safe UI actions."""
+        entries: list[dict[str, Any]] = []
+        for idx, item in enumerate(self.completed_tasks):
+            if is_completed_today(item):
+                entries.append(
+                    {
+                        "index": idx,
+                        "text": get_task_text(item),
+                        "has_hidden_date": bool(get_task_hidden_date(item)),
+                    }
+                )
+        return entries
+
+    def _format_load_status(self) -> str:
+        completed_today = sum(1 for item in self.completed_tasks if is_completed_today(item))
+        archived = len(self.completed_tasks) - completed_today
+        completed_part = (
+            f"{completed_today} completed ({archived} archived)"
+            if archived > 0
+            else f"{completed_today} completed"
+        )
+        return (
+            f"Loaded {len(self.pending_tasks)} active, {completed_part}, "
+            f"{len(self.long_term_tasks)} long-term from {self._data_path.name}"
+        )
 
     def _state(self, status: str = "", status_color: str = "#3b82f6") -> dict[str, Any]:
         self.long_term_tasks = sort_long_term_tasks(self.long_term_tasks)
         return {
-            "data_path": str(self.data_path),
-            "image_path": str(self.image_dir / self.image_name),
+            "data_path": str(self._data_path),
+            "image_path": str(self._image_dir / self.image_name),
             "width": self.aspect_ratio["width"],
             "height": self.aspect_ratio["height"],
             "unit": self.aspect_ratio["unit"],
@@ -134,36 +167,33 @@ class TodoApi:
                 {"text": get_task_text(item), "has_hidden_date": bool(get_task_hidden_date(item))}
                 for item in self.pending_tasks
             ],
-            "completed": [
-                {"text": get_task_text(item), "has_hidden_date": bool(get_task_hidden_date(item))}
-                for item in self.completed_tasks
+            "completed": self._completed_today_entries(),
+            "long_term": [
+                {"task": item.get("task", ""), "date": item.get("date", "TBD")}
+                for item in self.long_term_tasks
             ],
-            "long_term": list(self.long_term_tasks),
             "status": status,
             "status_color": status_color,
         }
 
     def _load_active_json(self, create_if_missing: bool = False) -> str:
-        if self.data_path.exists():
-            loaded = load_todo_data(self.data_path)
+        if self._data_path.exists():
+            loaded = load_todo_data(self._data_path)
             self.pending_tasks = loaded["pending"]
             self.completed_tasks = loaded["completed"]
             self.long_term_tasks = sort_long_term_tasks(loaded.get("long_term", []))
             self.aspect_ratio = loaded["aspect_ratio"]
             self._remember_paths()
-            return (
-                f"Loaded {len(self.pending_tasks)} active, {len(self.completed_tasks)} completed, "
-                f"{len(self.long_term_tasks)} long-term from {self.data_path.name}"
-            )
+            return self._format_load_status()
         if create_if_missing:
             self._save_json_now()
-            return f"Initialized new JSON at {self.data_path}"
+            return f"Initialized new JSON at {self._data_path}"
         return "JSON file not found."
 
     def _save_json_now(self) -> bool:
         try:
             save_todo_data(
-                self.data_path,
+                self._data_path,
                 self.pending_tasks,
                 self.completed_tasks,
                 self.aspect_ratio,
@@ -181,7 +211,7 @@ class TodoApi:
         px_size = resolve_export_pixel_size(w, h, u)
         keep_image = bool(self.config_data.get("keep_image", False))
         if self.config_data.get("image_path_picked", False):
-            target_path = self.image_dir / self.image_name
+            target_path = self._image_dir / self.image_name
         else:
             target_path = get_config_dir() / self.image_name
 
@@ -202,32 +232,28 @@ class TodoApi:
         return f"Set wallpaper ({px_size[0]}×{px_size[1]} px); temporary image deleted"
 
     def get_initial_state(self) -> dict[str, Any]:
-        return self._state(
-            f"Loaded {len(self.pending_tasks)} active, {len(self.completed_tasks)} completed, "
-            f"{len(self.long_term_tasks)} long-term from {self.data_path.name}",
-            "#3b82f6",
-        )
+        return self._state(self._format_load_status(), "#3b82f6")
 
     def pick_json(self) -> dict[str, Any]:
-        if not self.window:
+        if not self._window:
             return self._state()
-        initial_dir = str(self.data_path.parent) if self.data_path.parent.exists() else str(Path.home())
-        result = self.window.create_file_dialog(
+        initial_dir = str(self._data_path.parent) if self._data_path.parent.exists() else str(Path.home())
+        result = self._window.create_file_dialog(
             webview.FileDialog.OPEN,
             directory=initial_dir,
             file_types=("JSON files (*.json)", "All files (*.*)"),
         )
         if not result:
             return self._state()
-        self.data_path = Path(result[0])
+        self._data_path = Path(result[0])
         msg = self._load_active_json(create_if_missing=False)
         return self._state(msg, "#3b82f6")
 
     def new_json(self) -> dict[str, Any]:
-        if not self.window:
+        if not self._window:
             return self._state()
-        initial_dir = str(self.data_path.parent) if self.data_path.parent.exists() else str(Path.home())
-        result = self.window.create_file_dialog(
+        initial_dir = str(self._data_path.parent) if self._data_path.parent.exists() else str(Path.home())
+        result = self._window.create_file_dialog(
             webview.FileDialog.SAVE,
             directory=initial_dir,
             save_filename="todos.json",
@@ -236,18 +262,18 @@ class TodoApi:
         if not result:
             return self._state()
         chosen = result[0] if isinstance(result, (list, tuple)) else result
-        self.data_path = Path(chosen)
+        self._data_path = Path(chosen)
         self.pending_tasks = []
         self.completed_tasks = []
         self.long_term_tasks = []
         self._save_json_now()
-        return self._state(f"Created new JSON: {self.data_path}", "#3b82f6")
+        return self._state(f"Created new JSON: {self._data_path}", "#3b82f6")
 
     def pick_image_path(self) -> dict[str, Any]:
-        if not self.window:
+        if not self._window:
             return self._state()
-        initial_dir = str(self.image_dir) if self.image_dir.exists() else str(get_default_image_dir())
-        result = self.window.create_file_dialog(
+        initial_dir = str(self._image_dir) if self._image_dir.exists() else str(get_default_image_dir())
+        result = self._window.create_file_dialog(
             webview.FileDialog.SAVE,
             directory=initial_dir,
             save_filename=self.image_name,
@@ -256,27 +282,27 @@ class TodoApi:
         if not result:
             return self._state()
         chosen = Path(result[0] if isinstance(result, (list, tuple)) else result)
-        self.image_dir = chosen.parent
+        self._image_dir = chosen.parent
         self.image_name = chosen.name
         self.config_data["image_path_picked"] = True
         self._remember_paths()
         return self._state(f"Image save location set to {chosen}", "#3b82f6")
 
     def pick_image_folder(self) -> dict[str, Any]:
-        if not self.window:
+        if not self._window:
             return self._state()
-        initial_dir = str(self.image_dir) if self.image_dir.exists() else str(get_default_image_dir())
-        result = self.window.create_file_dialog(
+        initial_dir = str(self._image_dir) if self._image_dir.exists() else str(get_default_image_dir())
+        result = self._window.create_file_dialog(
             webview.FileDialog.FOLDER,
             directory=initial_dir,
         )
         if not result:
             return self._state()
         chosen = Path(result[0] if isinstance(result, (list, tuple)) else result)
-        self.image_dir = chosen
+        self._image_dir = chosen
         self.config_data["image_path_picked"] = True
         self._remember_paths()
-        return self._state(f"Image folder set to {self.image_dir}", "#3b82f6")
+        return self._state(f"Image folder set to {self._image_dir}", "#3b82f6")
 
     def _set_aspect_ratio_from_inputs(self, width: Any, height: Any, unit: str) -> None:
         w = float(str(width).strip())
@@ -319,7 +345,7 @@ class TodoApi:
         clean = text.strip()
         if not clean:
             return self._state()
-        self.pending_tasks.append(clean)
+        self.pending_tasks.append(make_task_item(clean, created_at=get_current_timestamp()))
         self._save_json_now()
         return self._state(f"Added task: {clean}", "#3b82f6")
 
@@ -327,7 +353,7 @@ class TodoApi:
         if not (0 <= idx < len(self.pending_tasks)):
             return self._state()
         item = self.pending_tasks.pop(idx)
-        self.completed_tasks.append(item)
+        self.completed_tasks.append(with_task_completed(item))
         self._save_json_now()
         return self._state(f"Completed: {get_task_text(item)}", "#22c55e")
 
@@ -356,8 +382,12 @@ class TodoApi:
         item = self.pending_tasks.pop(idx)
         task_text = get_task_text(item)
         saved_date = get_task_hidden_date(item)
+        created_at = get_task_timestamp(item)
         final_date = saved_date or (chosen_date.strip() or "TBD")
-        self.long_term_tasks.append({"task": task_text, "date": final_date})
+        entry = {"task": task_text, "date": final_date}
+        if created_at:
+            entry["created_at"] = created_at
+        self.long_term_tasks.append(entry)
         self._save_json_now()
         verb = "Reverted" if saved_date else "Moved"
         return self._state(f"{verb} to long-term [{final_date}]: {task_text}", "#f59e0b")
@@ -373,7 +403,7 @@ class TodoApi:
         if not (0 <= idx < len(self.completed_tasks)):
             return self._state()
         item = self.completed_tasks.pop(idx)
-        self.pending_tasks.append(item)
+        self.pending_tasks.append(without_task_completed(item))
         self._save_json_now()
         return self._state(f"Reverted to active: {get_task_text(item)}", "#3b82f6")
 
@@ -389,7 +419,9 @@ class TodoApi:
         if not clean:
             return self._state()
         final_date = date_str.strip() or "TBD"
-        self.long_term_tasks.append({"task": clean, "date": final_date})
+        self.long_term_tasks.append(
+            {"task": clean, "date": final_date, "created_at": get_current_timestamp()}
+        )
         self._save_json_now()
         return self._state(f"Added long-term task [{final_date}]: {clean}", "#f59e0b")
 
@@ -399,8 +431,16 @@ class TodoApi:
         entry = self.long_term_tasks.pop(idx)
         task_text = entry.get("task", "")
         task_date = entry.get("date", "TBD")
+        created_at = get_task_timestamp(entry)
         if task_text:
-            self.completed_tasks.append({"task": task_text, "date": task_date})
+            self.completed_tasks.append(
+                make_task_item(
+                    task_text,
+                    date_str=task_date,
+                    created_at=created_at,
+                    completed_at=get_current_timestamp(),
+                )
+            )
         self._save_json_now()
         return self._state(f"Completed long-term task: {task_text}", "#22c55e")
 
@@ -410,8 +450,11 @@ class TodoApi:
         entry = self.long_term_tasks.pop(idx)
         task_text = entry.get("task", "")
         task_date = entry.get("date", "TBD")
+        created_at = get_task_timestamp(entry)
         if task_text:
-            self.pending_tasks.append({"task": task_text, "date": task_date})
+            self.pending_tasks.append(
+                make_task_item(task_text, date_str=task_date, created_at=created_at)
+            )
         self._save_json_now()
         return self._state(f"Moved to active (date kept in JSON): {task_text}", "#3b82f6")
 
@@ -420,7 +463,11 @@ class TodoApi:
         if not clean or not (0 <= idx < len(self.long_term_tasks)):
             return self._state()
         final_date = new_date.strip() or "TBD"
-        self.long_term_tasks[idx] = {"task": clean, "date": final_date}
+        created_at = get_task_timestamp(self.long_term_tasks[idx])
+        updated = {"task": clean, "date": final_date}
+        if created_at:
+            updated["created_at"] = created_at
+        self.long_term_tasks[idx] = updated
         self._save_json_now()
         return self._state(f"Updated long-term task [{final_date}]: {clean}", "#f59e0b")
 
@@ -450,7 +497,7 @@ def main() -> None:
         min_size=(980, 620),
         background_color="#0b0d11",
     )
-    api.attach_window(window)
+    api._attach_window(window)
     window.events.shown += lambda: _apply_window_chrome(window, icon_path)
 
     webview.start(icon=str(icon_path) if icon_path.exists() else None)
