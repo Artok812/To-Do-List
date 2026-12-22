@@ -16,6 +16,7 @@ from storage import (
     format_fixed_date,
     get_task_note,
     get_task_text,
+    is_long_term_due_today,
     is_long_term_overdue,
     sort_long_term_tasks,
 )
@@ -198,12 +199,14 @@ def _draw_task_panel(
         badge_text: str | None = None
         note_text: str | None = None
         is_overdue = False
+        is_due_today = False
         if isinstance(entry, Mapping):
             task_text = str(entry.get("task", ""))
             badge_text = entry.get("badge")
             raw_note = str(entry.get("note") or "").strip()
             note_text = None if is_completed or not raw_note else raw_note
             is_overdue = bool(entry.get("overdue", False))
+            is_due_today = bool(entry.get("due_today", False))
         elif isinstance(entry, tuple):
             if len(entry) == 3:
                 badge_text, task_text, is_overdue = entry
@@ -235,9 +238,18 @@ def _draw_task_panel(
             )
             break
 
-        item_accent = (248, 113, 113) if is_overdue else accent_color
-        badge_fill = (46, 24, 26) if is_overdue else (38, 34, 24)
-        badge_outline = (110, 44, 48) if is_overdue else (88, 70, 36)
+        if is_overdue:
+            item_accent = (248, 113, 113)
+            badge_fill = (46, 24, 26)
+            badge_outline = (110, 44, 48)
+        elif is_due_today:
+            item_accent = (74, 222, 128)
+            badge_fill = (22, 42, 30)
+            badge_outline = (42, 96, 62)
+        else:
+            item_accent = accent_color
+            badge_fill = (38, 34, 24)
+            badge_outline = (88, 70, 36)
 
         bullet_top = cursor_y + max(2, (line_height - bullet_d) // 2 + int(2 * scale))
         draw.ellipse(
@@ -330,6 +342,7 @@ def render_todo_image(
             "task": item.get("task", ""),
             "note": get_task_note(item),
             "overdue": is_long_term_overdue(item.get("date", "TBD")),
+            "due_today": is_long_term_due_today(item.get("date", "TBD")),
         }
         for item in sorted_long_term
     ]

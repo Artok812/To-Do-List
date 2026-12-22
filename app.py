@@ -25,6 +25,7 @@ from storage import (
     get_task_text,
     get_task_timestamp,
     is_completed_today,
+    is_long_term_due_today,
     is_long_term_overdue,
     load_app_config,
     load_todo_data,
@@ -182,6 +183,7 @@ class TodoApi:
                     "date": item.get("date", "TBD"),
                     "note": get_task_note(item) or "",
                     "overdue": is_long_term_overdue(item.get("date", "TBD")),
+                    "due_today": is_long_term_due_today(item.get("date", "TBD")),
                 }
                 for item in self.long_term_tasks
             ],

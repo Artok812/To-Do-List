@@ -22,6 +22,7 @@ from storage import (
     get_task_timestamp,
     get_timestamp_date,
     is_completed_today,
+    is_long_term_due_today,
     is_long_term_overdue,
     load_app_config,
     load_todo_data,
@@ -339,28 +340,48 @@ class TodoWallpaperTests(unittest.TestCase):
         self.assertTrue(is_long_term_overdue("2025", today=today))
         self.assertFalse(is_long_term_overdue("2026", today=today))
 
-        # TBD and unparseable dates are never overdue
+        # TBD and unparseable dates are never overdue or due today
         self.assertFalse(is_long_term_overdue("TBD", today=today))
         self.assertFalse(is_long_term_overdue("tbd", today=today))
         self.assertFalse(is_long_term_overdue("", today=today))
         self.assertFalse(is_long_term_overdue("someday", today=today))
 
-        # Rendered wallpaper contains red pixels for overdue badge/bullet, not for TBD or future date
+        # Due-today detection for exact date and last day of partial periods
+        self.assertTrue(is_long_term_due_today("22-Dec-2026", today=today))
+        self.assertFalse(is_long_term_due_today("21-Dec-2026", today=today))
+        self.assertFalse(is_long_term_due_today("23-Dec-2026", today=today))
+        self.assertFalse(is_long_term_due_today("Dec 2026", today=today))
+        self.assertTrue(is_long_term_due_today("Dec 2026", today=date(2026, 12, 31)))
+        self.assertTrue(is_long_term_due_today("Q4 2026", today=date(2026, 12, 31)))
+        self.assertTrue(is_long_term_due_today("2026", today=date(2026, 12, 31)))
+        self.assertTrue(is_long_term_due_today("Feb 2028", today=date(2028, 2, 29)))
+        self.assertFalse(is_long_term_due_today("TBD", today=today))
+        self.assertFalse(is_long_term_due_today("someday", today=today))
+
+        # Rendered wallpaper contains red pixels for overdue, green for due-today, amber for TBD
         with tempfile.TemporaryDirectory() as tmp:
             overdue_img = Path(tmp) / "overdue.png"
+            due_today_img = Path(tmp) / "due_today.png"
             tbd_img = Path(tmp) / "tbd.png"
             past_date = (date.today() - timedelta(days=2)).strftime("%d-%b-%Y")
+            today_date = date.today().strftime("%d-%b-%Y")
             render_todo_image([], [], (1920, 1080), overdue_img, long_term=[{"task": "Past item", "date": past_date}])
+            render_todo_image([], [], (1920, 1080), due_today_img, long_term=[{"task": "Today item", "date": today_date}])
             render_todo_image([], [], (1920, 1080), tbd_img, long_term=[{"task": "TBD item", "date": "TBD"}])
 
-            with Image.open(overdue_img) as im_over, Image.open(tbd_img) as im_tbd:
+            with Image.open(overdue_img) as im_over, Image.open(due_today_img) as im_today, Image.open(tbd_img) as im_tbd:
                 # Sample only the Long-Term panel (right third)
                 crop_box = (1280, 120, 1850, 500)
                 over_px = list(im_over.crop(crop_box).get_flattened_data())
+                today_px = list(im_today.crop(crop_box).get_flattened_data())
                 tbd_px = list(im_tbd.crop(crop_box).get_flattened_data())
                 self.assertIn((248, 113, 113), over_px)
                 self.assertIn((110, 44, 48), over_px)
+                self.assertIn((74, 222, 128), today_px)
+                self.assertIn((42, 96, 62), today_px)
+                self.assertNotIn((248, 113, 113), today_px)
                 self.assertNotIn((248, 113, 113), tbd_px)
+                self.assertNotIn((74, 222, 128), tbd_px)
                 self.assertIn((245, 179, 66), tbd_px)
 
     def test_notes_lifecycle_and_character_limits(self) -> None:

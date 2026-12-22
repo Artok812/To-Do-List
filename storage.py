@@ -433,6 +433,17 @@ def is_long_term_overdue(date_str: str, today: date | None = None) -> bool:
     return due < (today or date.today())
 
 
+def is_long_term_due_today(date_str: str, today: date | None = None) -> bool:
+    """Return True if a long-term task's date (or partial period's last day) is today.
+
+    TBD and unparseable dates are never due today.
+    """
+    due = get_long_term_sort_key(date_str)
+    if due == date.max:
+        return False
+    return due == (today or date.today())
+
+
 def format_fixed_date(date_str: str, width: int = 11) -> str:
     """Format any long-term date to an exact fixed character length for the wallpaper image."""
     text = " ".join(str(date_str).strip().split())
