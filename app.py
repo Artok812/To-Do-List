@@ -12,6 +12,8 @@ import webview
 from embedded_assets import APP_ICON_B64, UI_HTML
 from storage import (
     DEFAULT_ASPECT_RATIO,
+    MAX_NOTE_LENGTH,
+    MAX_TASK_LENGTH,
     TaskItem,
     compute_aspect_ratio_info,
     get_config_dir,
@@ -19,9 +21,11 @@ from storage import (
     get_default_data_path,
     get_default_image_dir,
     get_task_hidden_date,
+    get_task_note,
     get_task_text,
     get_task_timestamp,
     is_completed_today,
+    is_long_term_overdue,
     load_app_config,
     load_todo_data,
     make_task_item,
@@ -164,14 +168,24 @@ class TodoApi:
             "unit": self.aspect_ratio["unit"],
             "keep_image": bool(self.config_data.get("keep_image", False)),
             "pending": [
-                {"text": get_task_text(item), "has_hidden_date": bool(get_task_hidden_date(item))}
+                {
+                    "text": get_task_text(item),
+                    "note": get_task_note(item) or "",
+                    "has_hidden_date": bool(get_task_hidden_date(item)),
+                }
                 for item in self.pending_tasks
             ],
             "completed": self._completed_today_entries(),
             "long_term": [
-                {"task": item.get("task", ""), "date": item.get("date", "TBD")}
+                {
+                    "task": item.get("task", ""),
+                    "date": item.get("date", "TBD"),
+                    "note": get_task_note(item) or "",
+                    "overdue": is_long_term_overdue(item.get("date", "TBD")),
+                }
                 for item in self.long_term_tasks
             ],
+            "limits": {"task": MAX_TASK_LENGTH, "note": MAX_NOTE_LENGTH},
             "status": status,
             "status_color": status_color,
         }
@@ -341,11 +355,27 @@ class TodoApi:
         except Exception as exc:
             return self._state(f"Wallpaper error: {exc}", "#ef4444")
 
-    def add_active_task(self, text: str) -> dict[str, Any]:
+    def _clean_note(self, note: str | None) -> str:
+        return " ".join(str(note or "").splitlines()).strip()
+
+    def _validate_lengths(self, task_text: str, note_text: str = "") -> str | None:
+        if len(task_text) > MAX_TASK_LENGTH:
+            return f"Task cannot exceed {MAX_TASK_LENGTH} characters."
+        if len(note_text) > MAX_NOTE_LENGTH:
+            return f"Note cannot exceed {MAX_NOTE_LENGTH} characters."
+        return None
+
+    def add_active_task(self, text: str, note: str = "") -> dict[str, Any]:
         clean = text.strip()
         if not clean:
             return self._state()
-        self.pending_tasks.append(make_task_item(clean, created_at=get_current_timestamp()))
+        clean_note = self._clean_note(note)
+        error = self._validate_lengths(clean, clean_note)
+        if error:
+            return self._state(error, "#ef4444")
+        self.pending_tasks.append(
+            make_task_item(clean, note=clean_note or None, created_at=get_current_timestamp())
+        )
         self._save_json_now()
         return self._state(f"Added task: {clean}", "#3b82f6")
 
@@ -357,11 +387,24 @@ class TodoApi:
         self._save_json_now()
         return self._state(f"Completed: {get_task_text(item)}", "#22c55e")
 
-    def edit_active_task(self, idx: int, new_text: str) -> dict[str, Any]:
+    def edit_active_task(self, idx: int, new_text: str, new_note: str | None = None) -> dict[str, Any]:
         clean = new_text.strip()
         if not clean or not (0 <= idx < len(self.pending_tasks)):
             return self._state()
-        self.pending_tasks[idx] = with_task_text(self.pending_tasks[idx], clean)
+        existing = self.pending_tasks[idx]
+        final_note = get_task_note(existing) or "" if new_note is None else self._clean_note(new_note)
+        error = self._validate_lengths(clean, final_note)
+        if error:
+            return self._state(error, "#ef4444")
+        updated = with_task_text(existing, clean)
+        if new_note is not None:
+            updated = make_task_item(
+                get_task_text(updated),
+                date_str=get_task_hidden_date(updated),
+                note=final_note or None,
+                created_at=get_task_timestamp(updated),
+            )
+        self.pending_tasks[idx] = updated
         self._save_json_now()
         return self._state(f"Updated task: {clean}", "#3b82f6")
 
@@ -382,9 +425,12 @@ class TodoApi:
         item = self.pending_tasks.pop(idx)
         task_text = get_task_text(item)
         saved_date = get_task_hidden_date(item)
+        note_text = get_task_note(item)
         created_at = get_task_timestamp(item)
         final_date = saved_date or (chosen_date.strip() or "TBD")
         entry = {"task": task_text, "date": final_date}
+        if note_text:
+            entry["note"] = note_text
         if created_at:
             entry["created_at"] = created_at
         self.long_term_tasks.append(entry)
@@ -414,14 +460,19 @@ class TodoApi:
         self._save_json_now()
         return self._state(f"Deleted completed task: {get_task_text(removed)}", "#ef4444")
 
-    def add_long_term_task(self, text: str, date_str: str) -> dict[str, Any]:
+    def add_long_term_task(self, text: str, date_str: str, note: str = "") -> dict[str, Any]:
         clean = text.strip()
         if not clean:
             return self._state()
+        clean_note = self._clean_note(note)
+        error = self._validate_lengths(clean, clean_note)
+        if error:
+            return self._state(error, "#ef4444")
         final_date = date_str.strip() or "TBD"
-        self.long_term_tasks.append(
-            {"task": clean, "date": final_date, "created_at": get_current_timestamp()}
-        )
+        entry = {"task": clean, "date": final_date, "created_at": get_current_timestamp()}
+        if clean_note:
+            entry["note"] = clean_note
+        self.long_term_tasks.append(entry)
         self._save_json_now()
         return self._state(f"Added long-term task [{final_date}]: {clean}", "#f59e0b")
 
@@ -431,12 +482,14 @@ class TodoApi:
         entry = self.long_term_tasks.pop(idx)
         task_text = entry.get("task", "")
         task_date = entry.get("date", "TBD")
+        note_text = get_task_note(entry)
         created_at = get_task_timestamp(entry)
         if task_text:
             self.completed_tasks.append(
                 make_task_item(
                     task_text,
                     date_str=task_date,
+                    note=note_text,
                     created_at=created_at,
                     completed_at=get_current_timestamp(),
                 )
@@ -450,21 +503,35 @@ class TodoApi:
         entry = self.long_term_tasks.pop(idx)
         task_text = entry.get("task", "")
         task_date = entry.get("date", "TBD")
+        note_text = get_task_note(entry)
         created_at = get_task_timestamp(entry)
         if task_text:
             self.pending_tasks.append(
-                make_task_item(task_text, date_str=task_date, created_at=created_at)
+                make_task_item(task_text, date_str=task_date, note=note_text, created_at=created_at)
             )
         self._save_json_now()
         return self._state(f"Moved to active (date kept in JSON): {task_text}", "#3b82f6")
 
-    def edit_long_term_task(self, idx: int, new_text: str, new_date: str) -> dict[str, Any]:
+    def edit_long_term_task(
+        self,
+        idx: int,
+        new_text: str,
+        new_date: str,
+        new_note: str | None = None,
+    ) -> dict[str, Any]:
         clean = new_text.strip()
         if not clean or not (0 <= idx < len(self.long_term_tasks)):
             return self._state()
+        existing = self.long_term_tasks[idx]
+        final_note = get_task_note(existing) or "" if new_note is None else self._clean_note(new_note)
+        error = self._validate_lengths(clean, final_note)
+        if error:
+            return self._state(error, "#ef4444")
         final_date = new_date.strip() or "TBD"
-        created_at = get_task_timestamp(self.long_term_tasks[idx])
+        created_at = get_task_timestamp(existing)
         updated = {"task": clean, "date": final_date}
+        if final_note:
+            updated["note"] = final_note
         if created_at:
             updated["created_at"] = created_at
         self.long_term_tasks[idx] = updated

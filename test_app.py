@@ -9,16 +9,20 @@ from pathlib import Path
 from PIL import Image
 
 from storage import (
+    MAX_NOTE_LENGTH,
+    MAX_TASK_LENGTH,
     compute_aspect_ratio_info,
     filter_completed_today,
     format_fixed_date,
     get_long_term_sort_key,
     get_task_completed_timestamp,
     get_task_hidden_date,
+    get_task_note,
     get_task_text,
     get_task_timestamp,
     get_timestamp_date,
     is_completed_today,
+    is_long_term_overdue,
     load_app_config,
     load_todo_data,
     resolve_export_pixel_size,
@@ -314,6 +318,148 @@ class TodoWallpaperTests(unittest.TestCase):
                 # Reload status reports archived count clearly
                 status_msg = api._load_active_json()
                 self.assertIn("1 completed (2 archived)", status_msg)
+        finally:
+            if orig is not None:
+                cfg.write_text(orig, encoding="utf-8")
+
+    def test_long_term_overdue_detection_and_wallpaper_colors(self) -> None:
+        from datetime import timedelta
+
+        today = date(2026, 12, 22)
+        self.assertTrue(is_long_term_overdue("20-Dec-2026", today=today))
+        self.assertTrue(is_long_term_overdue("21-Dec-2026", today=today))
+        self.assertFalse(is_long_term_overdue("22-Dec-2026", today=today))
+        self.assertFalse(is_long_term_overdue("23-Dec-2026", today=today))
+
+        # Partial dates become overdue only after their period ends
+        self.assertTrue(is_long_term_overdue("Nov 2026", today=today))
+        self.assertFalse(is_long_term_overdue("Dec 2026", today=today))
+        self.assertTrue(is_long_term_overdue("Q3 2026", today=today))
+        self.assertFalse(is_long_term_overdue("Q4 2026", today=today))
+        self.assertTrue(is_long_term_overdue("2025", today=today))
+        self.assertFalse(is_long_term_overdue("2026", today=today))
+
+        # TBD and unparseable dates are never overdue
+        self.assertFalse(is_long_term_overdue("TBD", today=today))
+        self.assertFalse(is_long_term_overdue("tbd", today=today))
+        self.assertFalse(is_long_term_overdue("", today=today))
+        self.assertFalse(is_long_term_overdue("someday", today=today))
+
+        # Rendered wallpaper contains red pixels for overdue badge/bullet, not for TBD or future date
+        with tempfile.TemporaryDirectory() as tmp:
+            overdue_img = Path(tmp) / "overdue.png"
+            tbd_img = Path(tmp) / "tbd.png"
+            past_date = (date.today() - timedelta(days=2)).strftime("%d-%b-%Y")
+            render_todo_image([], [], (1920, 1080), overdue_img, long_term=[{"task": "Past item", "date": past_date}])
+            render_todo_image([], [], (1920, 1080), tbd_img, long_term=[{"task": "TBD item", "date": "TBD"}])
+
+            with Image.open(overdue_img) as im_over, Image.open(tbd_img) as im_tbd:
+                # Sample only the Long-Term panel (right third)
+                crop_box = (1280, 120, 1850, 500)
+                over_px = list(im_over.crop(crop_box).get_flattened_data())
+                tbd_px = list(im_tbd.crop(crop_box).get_flattened_data())
+                self.assertIn((248, 113, 113), over_px)
+                self.assertIn((110, 44, 48), over_px)
+                self.assertNotIn((248, 113, 113), tbd_px)
+                self.assertIn((245, 179, 66), tbd_px)
+
+    def test_notes_lifecycle_and_character_limits(self) -> None:
+        import os
+        from unittest.mock import patch
+        import app as app_mod
+        import wallpaper as wp_mod
+
+        cfg = Path(os.getenv("APPDATA", "")) / "ToDoWallpaper" / "config.json"
+        orig = cfg.read_text(encoding="utf-8") if cfg.exists() else None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                api = app_mod.TodoApi()
+                api._data_path = Path(tmp) / "notes_todos.json"
+                api.pending_tasks = []
+                api.completed_tasks = []
+                api.long_term_tasks = []
+
+                # Exact boundaries accepted
+                task_50 = "A" * MAX_TASK_LENGTH
+                note_100 = "N" * MAX_NOTE_LENGTH
+                st = api.add_active_task(task_50, note_100)
+                self.assertEqual(len(api.pending_tasks), 1)
+                self.assertEqual(st["pending"][0]["note"], note_100)
+
+                st = api.add_long_term_task(task_50, "TBD", note_100)
+                self.assertEqual(len(api.long_term_tasks), 1)
+                self.assertEqual(st["long_term"][0]["note"], note_100)
+
+                # Over-limit rejected across all 4 fields (add & edit)
+                for st_err in (
+                    api.add_active_task("A" * (MAX_TASK_LENGTH + 1), ""),
+                    api.add_active_task("Valid", "N" * (MAX_NOTE_LENGTH + 1)),
+                    api.add_long_term_task("A" * (MAX_TASK_LENGTH + 1), "TBD", ""),
+                    api.add_long_term_task("Valid", "TBD", "N" * (MAX_NOTE_LENGTH + 1)),
+                    api.edit_active_task(0, "A" * (MAX_TASK_LENGTH + 1), ""),
+                    api.edit_active_task(0, "Valid", "N" * (MAX_NOTE_LENGTH + 1)),
+                    api.edit_long_term_task(0, "A" * (MAX_TASK_LENGTH + 1), "TBD", ""),
+                    api.edit_long_term_task(0, "Valid", "TBD", "N" * (MAX_NOTE_LENGTH + 1)),
+                ):
+                    self.assertEqual(st_err["status_color"], "#ef4444")
+                self.assertEqual(len(api.pending_tasks), 1)
+                self.assertEqual(len(api.long_term_tasks), 1)
+
+                # Edit updates note, None preserves, "" clears
+                api.edit_active_task(0, "Active item", "Check logs first")
+                self.assertEqual(get_task_note(api.pending_tasks[0]), "Check logs first")
+                api.edit_active_task(0, "Active item renamed")
+                self.assertEqual(get_task_note(api.pending_tasks[0]), "Check logs first")
+
+                # Move active -> long-term -> active preserves note
+                api.move_active_to_long_term(0, "Q1 2027")
+                lt_idx = next(i for i, e in enumerate(api.long_term_tasks) if e["task"] == "Active item renamed")
+                self.assertEqual(get_task_note(api.long_term_tasks[lt_idx]), "Check logs first")
+                api.move_long_term_to_active(lt_idx)
+                self.assertEqual(get_task_note(api.pending_tasks[-1]), "Check logs first")
+
+                # Complete active & long-term: note remains in JSON archive but hidden in UI completed list
+                st = api.complete_active_task(0)
+                self.assertEqual(get_task_note(api.completed_tasks[-1]), "Check logs first")
+                self.assertNotIn("note", st["completed"][0])
+
+                # Edit long-term note and complete it
+                api.edit_long_term_task(0, "LT item", "TBD", "Ask Raj for details")
+                st = api.complete_long_term_task(0)
+                self.assertEqual(get_task_note(api.completed_tasks[-1]), "Ask Raj for details")
+                self.assertTrue(all("note" not in c for c in st["completed"]))
+
+                # Reverting completed task back to active restores its visible note
+                st = api.revert_completed_to_active(0)
+                self.assertEqual(st["pending"][0]["note"], "Check logs first")
+
+                # Clearing note removes it from JSON dict
+                api.edit_active_task(0, "Active item renamed", "")
+                self.assertIsNone(get_task_note(api.pending_tasks[0]))
+                loaded = load_todo_data(api._data_path)
+                self.assertNotIn("note", loaded["pending"][0])
+                self.assertEqual(get_task_note(loaded["completed"][0]), "Ask Raj for details")
+
+                # Wallpaper passes notes for Active & Long-Term, never for Completed
+                captured = {}
+                orig_draw = wp_mod._draw_task_panel
+
+                def spy(draw, box, title, tasks, *args, **kwargs):
+                    captured[title] = list(tasks)
+                    return orig_draw(draw, box, title, tasks, *args, **kwargs)
+
+                with patch.object(wp_mod, "_draw_task_panel", side_effect=spy):
+                    out = Path(tmp) / "notes_wp.png"
+                    wp_mod.render_todo_image(
+                        [{"task": "Active A", "note": "Active note"}],
+                        [{"task": "Done B", "note": "Secret note", "completed_at": f"{date.today()}T10:00:00"}],
+                        (1920, 1080),
+                        out,
+                        long_term=[{"task": "LT C", "date": "TBD", "note": "LT note"}],
+                    )
+                self.assertEqual(captured["Active Tasks"][0]["note"], "Active note")
+                self.assertEqual(captured["Long-Term Tasks"][0]["note"], "LT note")
+                self.assertEqual(captured["Completed Tasks"], ["Done B"])
         finally:
             if orig is not None:
                 cfg.write_text(orig, encoding="utf-8")

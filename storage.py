@@ -14,6 +14,8 @@ from typing import Any, Sequence
 TaskItem = str | dict[str, str]
 
 SUPPORTED_UNITS = ("pixels", "inches", "cm", "mm", "ratio")
+MAX_TASK_LENGTH = 50
+MAX_NOTE_LENGTH = 100
 
 DEFAULT_ASPECT_RATIO: dict[str, Any] = {
     "width": 1920,
@@ -233,6 +235,14 @@ def get_task_hidden_date(item: TaskItem) -> str | None:
     return None
 
 
+def get_task_note(item: TaskItem) -> str | None:
+    """Return the optional note on a task item, if any."""
+    if isinstance(item, dict):
+        val = str(item.get("note", "")).strip()
+        return val or None
+    return None
+
+
 def get_task_timestamp(item: TaskItem) -> str | None:
     """Return the creation timestamp on a task item, if recorded."""
     if isinstance(item, dict):
@@ -267,19 +277,23 @@ def make_task_item(
     text: str,
     *,
     date_str: str | None = None,
+    note: str | None = None,
     created_at: str | None = None,
     completed_at: str | None = None,
 ) -> TaskItem:
     """Build a task entry dict when metadata is present, else a plain string."""
     clean_text = str(text)
     clean_date = str(date_str).strip() if date_str else ""
+    clean_note = str(note).strip() if note else ""
     clean_created = str(created_at).strip() if created_at else ""
     clean_completed = str(completed_at).strip() if completed_at else ""
-    if not (clean_date or clean_created or clean_completed):
+    if not (clean_date or clean_note or clean_created or clean_completed):
         return clean_text
     entry: dict[str, str] = {"task": clean_text}
     if clean_date:
         entry["date"] = clean_date
+    if clean_note:
+        entry["note"] = clean_note
     if clean_created:
         entry["created_at"] = clean_created
     if clean_completed:
@@ -288,10 +302,22 @@ def make_task_item(
 
 
 def with_task_text(item: TaskItem, new_text: str) -> TaskItem:
-    """Return an updated item preserving any hidden date and timestamps."""
+    """Return an updated item preserving any hidden date, note, and timestamps."""
     return make_task_item(
         new_text,
         date_str=get_task_hidden_date(item),
+        note=get_task_note(item),
+        created_at=get_task_timestamp(item),
+        completed_at=get_task_completed_timestamp(item),
+    )
+
+
+def with_task_note(item: TaskItem, new_note: str | None) -> TaskItem:
+    """Return an updated item with its note replaced or cleared while preserving metadata."""
+    return make_task_item(
+        get_task_text(item),
+        date_str=get_task_hidden_date(item),
+        note=new_note,
         created_at=get_task_timestamp(item),
         completed_at=get_task_completed_timestamp(item),
     )
@@ -302,6 +328,7 @@ def with_task_completed(item: TaskItem, completed_at: str | None = None) -> Task
     return make_task_item(
         get_task_text(item),
         date_str=get_task_hidden_date(item),
+        note=get_task_note(item),
         created_at=get_task_timestamp(item),
         completed_at=completed_at or get_current_timestamp(),
     )
@@ -312,6 +339,7 @@ def without_task_completed(item: TaskItem) -> TaskItem:
     return make_task_item(
         get_task_text(item),
         date_str=get_task_hidden_date(item),
+        note=get_task_note(item),
         created_at=get_task_timestamp(item),
     )
 
@@ -393,6 +421,18 @@ def sort_long_term_tasks(tasks: Sequence[dict[str, str]]) -> list[dict[str, str]
     )
 
 
+def is_long_term_overdue(date_str: str, today: date | None = None) -> bool:
+    """Return True if a long-term task's due date is strictly before today.
+
+    Partial dates become overdue only after their period ends (e.g. Dec 2026 after 2026-12-31).
+    TBD and unparseable dates are never overdue.
+    """
+    due = get_long_term_sort_key(date_str)
+    if due == date.max:
+        return False
+    return due < (today or date.today())
+
+
 def format_fixed_date(date_str: str, width: int = 11) -> str:
     """Format any long-term date to an exact fixed character length for the wallpaper image."""
     text = " ".join(str(date_str).strip().split())
@@ -459,6 +499,7 @@ def load_todo_data(json_path: Path) -> dict[str, Any]:
                         make_task_item(
                             task_text,
                             date_str=str(item.get("date", "")).strip() or None,
+                            note=str(item.get("note", "")).strip() or None,
                             created_at=str(item.get("created_at", "")).strip() or None,
                             completed_at=str(item.get("completed_at", "")).strip() or None,
                         )
@@ -478,9 +519,12 @@ def load_todo_data(json_path: Path) -> dict[str, Any]:
             if isinstance(item, dict):
                 task_text = str(item.get("task", "")).strip()
                 date_text = str(item.get("date", "TBD")).strip() or "TBD"
+                note_text = str(item.get("note", "")).strip()
                 created_at = str(item.get("created_at", "")).strip()
                 if task_text:
                     entry = {"task": task_text, "date": date_text}
+                    if note_text:
+                        entry["note"] = note_text
                     if created_at:
                         entry["created_at"] = created_at
                     parsed_long_term.append(entry)
@@ -515,12 +559,16 @@ def save_todo_data(
         return make_task_item(
             get_task_text(item),
             date_str=get_task_hidden_date(item),
+            note=get_task_note(item),
             created_at=get_task_timestamp(item),
             completed_at=get_task_completed_timestamp(item),
         )
 
     def _serialize_long_term(item: dict[str, str]) -> dict[str, str]:
         entry = {"task": str(item["task"]), "date": str(item.get("date", "TBD"))}
+        note = get_task_note(item)
+        if note:
+            entry["note"] = note
         created_at = get_task_timestamp(item)
         if created_at:
             entry["created_at"] = created_at

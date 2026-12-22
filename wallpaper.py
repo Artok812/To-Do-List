@@ -6,11 +6,19 @@ import ctypes
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
-from storage import TaskItem, filter_completed_today, format_fixed_date, get_task_text, sort_long_term_tasks
+from storage import (
+    TaskItem,
+    filter_completed_today,
+    format_fixed_date,
+    get_task_note,
+    get_task_text,
+    is_long_term_overdue,
+    sort_long_term_tasks,
+)
 
 
 SPI_SETDESKWALLPAPER = 20
@@ -90,7 +98,7 @@ def _draw_task_panel(
     draw: ImageDraw.ImageDraw,
     box: tuple[int, int, int, int],
     title: str,
-    tasks: Sequence[str | tuple[str, str]],
+    tasks: Sequence[str | tuple[str, str] | tuple[str, str, bool] | Mapping[str, Any]],
     accent_color: tuple[int, int, int],
     is_completed: bool,
     scale: float,
@@ -166,6 +174,9 @@ def _draw_task_panel(
         return
 
     line_height = max(18, int(28 * scale))
+    note_font = _load_font(max(11, int(17 * scale)), bold=False)
+    note_line_height = max(14, int(22 * scale))
+    note_gap = max(2, int(3 * scale))
     row_gap = max(8, int(14 * scale))
     bottom_limit = y2 - pad - line_height
 
@@ -184,18 +195,36 @@ def _draw_task_panel(
 
     for idx, entry in enumerate(tasks):
         bullet_x = x1 + pad
-        if isinstance(entry, tuple):
-            badge_text, task_text = entry
+        badge_text: str | None = None
+        note_text: str | None = None
+        is_overdue = False
+        if isinstance(entry, Mapping):
+            task_text = str(entry.get("task", ""))
+            badge_text = entry.get("badge")
+            raw_note = str(entry.get("note") or "").strip()
+            note_text = None if is_completed or not raw_note else raw_note
+            is_overdue = bool(entry.get("overdue", False))
+        elif isinstance(entry, tuple):
+            if len(entry) == 3:
+                badge_text, task_text, is_overdue = entry
+            else:
+                badge_text, task_text = entry
+        else:
+            task_text = str(entry)
+
+        if badge_text is not None:
             bx1 = bullet_x + bullet_d + bullet_gap
             text_x = bx1 + badge_w + badge_gap
         else:
-            badge_text, task_text = None, entry
             bx1 = 0
             text_x = bullet_x + bullet_d + bullet_gap
 
         max_text_w = max(60, (x2 - pad) - text_x)
         wrapped = _wrap_text(draw, task_text, item_font, max_text_w)
-        needed_h = len(wrapped) * line_height + row_gap
+        wrapped_note = _wrap_text(draw, note_text, note_font, max_text_w) if note_text else []
+        task_h = len(wrapped) * line_height
+        note_h = (note_gap + len(wrapped_note) * note_line_height) if wrapped_note else 0
+        needed_h = task_h + note_h + row_gap
         if cursor_y + needed_h > bottom_limit and idx < len(tasks):
             remaining = len(tasks) - idx
             draw.text(
@@ -206,10 +235,14 @@ def _draw_task_panel(
             )
             break
 
+        item_accent = (248, 113, 113) if is_overdue else accent_color
+        badge_fill = (46, 24, 26) if is_overdue else (38, 34, 24)
+        badge_outline = (110, 44, 48) if is_overdue else (88, 70, 36)
+
         bullet_top = cursor_y + max(2, (line_height - bullet_d) // 2 + int(2 * scale))
         draw.ellipse(
             (bullet_x, bullet_top, bullet_x + bullet_d, bullet_top + bullet_d),
-            fill=accent_color,
+            fill=item_accent,
         )
 
         if badge_text is not None:
@@ -217,15 +250,15 @@ def _draw_task_panel(
             draw.rounded_rectangle(
                 (bx1, by1, bx1 + badge_w, by1 + badge_h),
                 radius=max(4, int(6 * scale)),
-                fill=(38, 34, 24),
-                outline=(88, 70, 36),
+                fill=badge_fill,
+                outline=badge_outline,
                 width=max(1, int(1.2 * scale)),
             )
             draw.text(
                 (bx1 + badge_pad_x, by1 + badge_pad_y - int(1 * scale)),
                 badge_text,
                 font=mono_font,
-                fill=accent_color,
+                fill=item_accent,
             )
 
         text_color = (182, 190, 204) if is_completed else (234, 238, 245)
@@ -233,7 +266,17 @@ def _draw_task_panel(
             ly = cursor_y + line_idx * line_height
             draw.text((text_x, ly), line, font=item_font, fill=text_color)
 
-        cursor_y += len(wrapped) * line_height + row_gap
+        if wrapped_note:
+            note_top = cursor_y + task_h + note_gap
+            for note_idx, line in enumerate(wrapped_note):
+                draw.text(
+                    (text_x, note_top + note_idx * note_line_height),
+                    line,
+                    font=note_font,
+                    fill=(142, 152, 168),
+                )
+
+        cursor_y += task_h + note_h + row_gap
 
 
 def render_todo_image(
@@ -275,11 +318,19 @@ def render_todo_image(
     content_left = margin_x
     content_right = width - margin_x
 
-    active_texts = [get_task_text(item) for item in pending]
+    active_items: list[dict[str, Any]] = [
+        {"task": get_task_text(item), "note": get_task_note(item)}
+        for item in pending
+    ]
     completed_texts = [get_task_text(item) for item in filter_completed_today(completed)]
     sorted_long_term = sort_long_term_tasks([dict(item) for item in long_term])
-    long_term_items: list[tuple[str, str]] = [
-        (format_fixed_date(item.get("date", "TBD")), item.get("task", ""))
+    long_term_items: list[dict[str, Any]] = [
+        {
+            "badge": format_fixed_date(item.get("date", "TBD")),
+            "task": item.get("task", ""),
+            "note": get_task_note(item),
+            "overdue": is_long_term_overdue(item.get("date", "TBD")),
+        }
         for item in sorted_long_term
     ]
 
@@ -295,7 +346,7 @@ def render_todo_image(
         box_2 = (content_left, box_1[3] + gap, content_right, box_1[3] + gap + row_h)
         box_3 = (content_left, box_2[3] + gap, content_right, content_bottom)
 
-    _draw_task_panel(draw, box_1, "Active Tasks", active_texts, (88, 166, 255), False, scale)
+    _draw_task_panel(draw, box_1, "Active Tasks", active_items, (88, 166, 255), False, scale)
     _draw_task_panel(draw, box_2, "Completed Tasks", completed_texts, (63, 185, 118), True, scale)
     _draw_task_panel(
         draw,

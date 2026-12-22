@@ -280,8 +280,19 @@
 
     .add-bar .input {
       flex: 1;
+      min-width: 0;
       font-size: 13.5px;
       padding: 8px 12px;
+    }
+
+    .add-bar .note-input {
+      flex: 1.15;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .add-bar .note-input:focus {
+      color: var(--text);
     }
 
     /* 3 Columns */
@@ -334,16 +345,33 @@
       background: rgba(255, 255, 255, 0.06);
     }
 
+    .lt-input-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
     .lt-input-row {
       display: flex;
       gap: 6px;
-      margin-bottom: 10px;
       align-items: center;
     }
 
     .lt-input-row .input {
       flex: 1;
       min-width: 0;
+    }
+
+    .lt-note-input {
+      width: 100%;
+      font-size: 12px;
+      padding: 6px 10px;
+      color: var(--text-muted);
+    }
+
+    .lt-note-input:focus {
+      color: var(--text);
     }
 
     .date-btn {
@@ -468,13 +496,32 @@
       margin-top: 1px;
     }
 
-    .task-text {
+    .date-chip.overdue {
+      color: #f87171;
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.34);
+    }
+
+    .task-content {
       flex: 1;
       min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding-right: 4px;
+    }
+
+    .task-text {
       word-break: break-word;
       font-size: 13px;
       color: var(--text);
-      padding-right: 4px;
+    }
+
+    .task-note {
+      word-break: break-word;
+      font-size: 11.5px;
+      line-height: 1.35;
+      color: var(--text-muted);
     }
 
     .task-row.completed .task-text {
@@ -786,6 +833,35 @@
       color: var(--text-muted);
     }
 
+    .modal-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .modal-field-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .char-count {
+      font-family: "Consolas", monospace;
+      font-size: 11px;
+      color: #647084;
+    }
+
+    .char-count.near-limit {
+      color: var(--amber);
+    }
+
+    textarea.input {
+      resize: none;
+      line-height: 1.35;
+    }
+
     .modal-actions {
       display: flex;
       align-items: center;
@@ -861,7 +937,8 @@
 
     <!-- Quick Add Active Task -->
     <div class="card add-bar">
-      <input id="newTaskInput" class="input" type="text" placeholder="Add a new active task..." />
+      <input id="newTaskInput" class="input" type="text" maxlength="50" placeholder="Add a new active task..." />
+      <input id="newTaskNoteInput" class="input note-input" type="text" maxlength="100" placeholder="Optional note..." />
       <button class="btn btn-primary" onclick="addActiveTask()">Add</button>
     </div>
 
@@ -900,13 +977,16 @@
           </div>
           <span id="longTermCount" class="count-badge" style="color:#fbbf24">0</span>
         </div>
-        <div class="lt-input-row">
-          <input id="ltTaskInput" class="input" type="text" placeholder="Add long-term task..." />
-          <button id="ltDateBtn" class="date-btn" onclick="openCalendarForNew()">
-            <span class="cal-icon-slot"></span>
-            <span id="ltDateLabel">TBD</span>
-          </button>
-          <button class="btn btn-primary" onclick="addLongTermTask()">Add</button>
+        <div class="lt-input-group">
+          <div class="lt-input-row">
+            <input id="ltTaskInput" class="input" type="text" maxlength="50" placeholder="Add long-term task..." />
+            <button id="ltDateBtn" class="date-btn" onclick="openCalendarForNew()">
+              <span class="cal-icon-slot"></span>
+              <span id="ltDateLabel">TBD</span>
+            </button>
+            <button class="btn btn-primary" onclick="addLongTermTask()">Add</button>
+          </div>
+          <input id="ltNoteInput" class="input lt-note-input" type="text" maxlength="100" placeholder="Optional note..." />
         </div>
         <div id="longTermList" class="task-list"></div>
       </div>
@@ -989,7 +1069,20 @@
     <div class="modal">
       <div id="editModalTitle" class="modal-title">Edit Task</div>
       <div style="display:flex; flex-direction:column; gap:10px">
-        <input id="editTaskInput" class="input" type="text" />
+        <div class="modal-field">
+          <div class="modal-field-head">
+            <span>Task</span>
+            <span id="editTaskCount" class="char-count">0/50</span>
+          </div>
+          <input id="editTaskInput" class="input" type="text" maxlength="50" />
+        </div>
+        <div class="modal-field">
+          <div class="modal-field-head">
+            <span>Note (optional)</span>
+            <span id="editNoteCount" class="char-count">0/100</span>
+          </div>
+          <textarea id="editNoteInput" class="input" rows="2" maxlength="100" placeholder="Add a note..."></textarea>
+        </div>
         <div id="editDateRow" style="display:none; align-items:center; gap:8px">
           <span class="field-label">Date:</span>
           <button class="date-btn" onclick="openCalendarForEdit()">
@@ -1023,6 +1116,19 @@
     let calViewMonth = new Date().getMonth();
     let calSelectedDate = new Date();
     let editCtx = null;
+    let maxTaskLen = 50;
+    let maxNoteLen = 100;
+
+    function updateEditCounters() {
+      const taskInp = document.getElementById("editTaskInput");
+      const noteInp = document.getElementById("editNoteInput");
+      const tCount = document.getElementById("editTaskCount");
+      const nCount = document.getElementById("editNoteCount");
+      tCount.textContent = `${taskInp.value.length}/${maxTaskLen}`;
+      nCount.textContent = `${noteInp.value.length}/${maxNoteLen}`;
+      tCount.classList.toggle("near-limit", taskInp.value.length >= maxTaskLen - 5);
+      nCount.classList.toggle("near-limit", noteInp.value.length >= maxNoteLen - 10);
+    }
 
     function initStaticControls() {
       document.querySelectorAll(".cal-icon-slot").forEach(el => el.innerHTML = SVG_CALENDAR);
@@ -1037,18 +1143,42 @@
       document.getElementById("newTaskInput").addEventListener("keydown", e => {
         if (e.key === "Enter") addActiveTask();
       });
+      document.getElementById("newTaskNoteInput").addEventListener("keydown", e => {
+        if (e.key === "Enter") addActiveTask();
+      });
       document.getElementById("ltTaskInput").addEventListener("keydown", e => {
+        if (e.key === "Enter") addLongTermTask();
+      });
+      document.getElementById("ltNoteInput").addEventListener("keydown", e => {
         if (e.key === "Enter") addLongTermTask();
       });
       document.getElementById("editTaskInput").addEventListener("keydown", e => {
         if (e.key === "Enter") saveEditModal();
       });
+      document.getElementById("editNoteInput").addEventListener("keydown", e => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          saveEditModal();
+        }
+      });
+      document.getElementById("editTaskInput").addEventListener("input", updateEditCounters);
+      document.getElementById("editNoteInput").addEventListener("input", updateEditCounters);
       initActiveDragReorder();
     }
 
     function applyState(state) {
       if (!state) return;
       appState = state;
+      if (state.limits) {
+        maxTaskLen = state.limits.task || 50;
+        maxNoteLen = state.limits.note || 100;
+        document.getElementById("newTaskInput").maxLength = maxTaskLen;
+        document.getElementById("newTaskNoteInput").maxLength = maxNoteLen;
+        document.getElementById("ltTaskInput").maxLength = maxTaskLen;
+        document.getElementById("ltNoteInput").maxLength = maxNoteLen;
+        document.getElementById("editTaskInput").maxLength = maxTaskLen;
+        document.getElementById("editNoteInput").maxLength = maxNoteLen;
+      }
       document.getElementById("jsonPath").value = state.data_path || "";
       document.getElementById("imagePath").value = state.image_path || "";
       document.getElementById("widthInput").value = state.width;
@@ -1091,7 +1221,10 @@
           <div class="cb-slot">
             <button class="cb-btn" title="Mark complete" onclick="completeActive(${idx})"></button>
           </div>
-          <span class="task-text">${escapeHtml(item.text)}</span>
+          <div class="task-content">
+            <span class="task-text">${escapeHtml(item.text)}</span>
+            ${item.note ? `<span class="task-note">${escapeHtml(item.note)}</span>` : ""}
+          </div>
           <div class="row-actions">
             <button class="icon-btn edit" title="Edit" onclick="openEditActive(${idx})">${SVG_EDIT}</button>
             <button class="icon-btn move" title="To Long-Term" onclick="moveActiveToLongTerm(${idx}, ${item.has_hidden_date})">${SVG_CALENDAR}</button>
@@ -1115,8 +1248,11 @@
           <div class="cb-slot">
             <button class="cb-btn" title="Mark complete" onclick="completeLongTerm(${idx})"></button>
           </div>
-          <span class="date-chip">${escapeHtml(item.date)}</span>
-          <span class="task-text">${escapeHtml(item.task)}</span>
+          <span class="date-chip${item.overdue ? " overdue" : ""}">${escapeHtml(item.date)}</span>
+          <div class="task-content">
+            <span class="task-text">${escapeHtml(item.task)}</span>
+            ${item.note ? `<span class="task-note">${escapeHtml(item.note)}</span>` : ""}
+          </div>
           <div class="row-actions">
             <button class="icon-btn move" title="Move to Active" onclick="moveLongTermToActive(${idx})">${SVG_RESTORE}</button>
             <button class="icon-btn edit" title="Edit" onclick="openEditLongTerm(${idx})">${SVG_EDIT}</button>
@@ -1271,10 +1407,17 @@
 
     async function addActiveTask() {
       const inp = document.getElementById("newTaskInput");
+      const noteInp = document.getElementById("newTaskNoteInput");
       const text = inp.value.trim();
       if (!text) return;
+      const note = noteInp.value.trim();
+      if (text.length > maxTaskLen || note.length > maxNoteLen) {
+        setStatus(`Task max ${maxTaskLen} chars, note max ${maxNoteLen} chars.`, "#ef4444");
+        return;
+      }
       inp.value = "";
-      applyState(await window.pywebview.api.add_active_task(text));
+      noteInp.value = "";
+      applyState(await window.pywebview.api.add_active_task(text, note));
     }
     async function completeActive(idx) { applyState(await window.pywebview.api.complete_active_task(idx)); }
     async function deleteActive(idx) { applyState(await window.pywebview.api.delete_active_task(idx)); }
@@ -1292,13 +1435,20 @@
 
     async function addLongTermTask() {
       const inp = document.getElementById("ltTaskInput");
+      const noteInp = document.getElementById("ltNoteInput");
       const text = inp.value.trim();
       if (!text) return;
+      const note = noteInp.value.trim();
+      if (text.length > maxTaskLen || note.length > maxNoteLen) {
+        setStatus(`Task max ${maxTaskLen} chars, note max ${maxNoteLen} chars.`, "#ef4444");
+        return;
+      }
       const d = newLtDate || "TBD";
       inp.value = "";
+      noteInp.value = "";
       newLtDate = "TBD";
       document.getElementById("ltDateLabel").textContent = "TBD";
-      applyState(await window.pywebview.api.add_long_term_task(text, d));
+      applyState(await window.pywebview.api.add_long_term_task(text, d, note));
     }
     async function completeLongTerm(idx) { applyState(await window.pywebview.api.complete_long_term_task(idx)); }
     async function moveLongTermToActive(idx) { applyState(await window.pywebview.api.move_long_term_to_active(idx)); }
@@ -1471,7 +1621,9 @@
       editCtx = { type: "active", idx };
       document.getElementById("editModalTitle").textContent = "Edit Active Task";
       document.getElementById("editTaskInput").value = appState.pending[idx].text;
+      document.getElementById("editNoteInput").value = appState.pending[idx].note || "";
       document.getElementById("editDateRow").style.display = "none";
+      updateEditCounters();
       document.getElementById("editModal").classList.add("open");
       document.getElementById("editTaskInput").focus();
     }
@@ -1480,8 +1632,10 @@
       editCtx = { type: "long_term", idx };
       document.getElementById("editModalTitle").textContent = "Edit Long-Term Task";
       document.getElementById("editTaskInput").value = appState.long_term[idx].task;
+      document.getElementById("editNoteInput").value = appState.long_term[idx].note || "";
       document.getElementById("editDateLabel").textContent = appState.long_term[idx].date;
       document.getElementById("editDateRow").style.display = "flex";
+      updateEditCounters();
       document.getElementById("editModal").classList.add("open");
       document.getElementById("editTaskInput").focus();
     }
@@ -1494,14 +1648,19 @@
     async function saveEditModal() {
       if (!editCtx) return;
       const txt = document.getElementById("editTaskInput").value.trim();
+      const note = document.getElementById("editNoteInput").value.replace(/\r?\n/g, " ").trim();
       if (!txt) return;
+      if (txt.length > maxTaskLen || note.length > maxNoteLen) {
+        setStatus(`Task max ${maxTaskLen} chars, note max ${maxNoteLen} chars.`, "#ef4444");
+        return;
+      }
       const ctx = editCtx;
       closeEditModal();
       if (ctx.type === "active") {
-        applyState(await window.pywebview.api.edit_active_task(ctx.idx, txt));
+        applyState(await window.pywebview.api.edit_active_task(ctx.idx, txt, note));
       } else {
         const d = document.getElementById("editDateLabel").textContent || "TBD";
-        applyState(await window.pywebview.api.edit_long_term_task(ctx.idx, txt, d));
+        applyState(await window.pywebview.api.edit_long_term_task(ctx.idx, txt, d, note));
       }
     }
 
