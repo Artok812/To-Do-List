@@ -243,6 +243,10 @@ def _draw_task_panel(
             badge_fill = (46, 24, 26)
             badge_outline = (110, 44, 48)
         elif is_due_today:
+            item_accent = (245, 179, 66)
+            badge_fill = (38, 34, 24)
+            badge_outline = (88, 70, 36)
+        elif badge_text is not None:
             item_accent = (74, 222, 128)
             badge_fill = (22, 42, 30)
             badge_outline = (42, 96, 62)

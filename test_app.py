@@ -358,7 +358,7 @@ class TodoWallpaperTests(unittest.TestCase):
         self.assertFalse(is_long_term_due_today("TBD", today=today))
         self.assertFalse(is_long_term_due_today("someday", today=today))
 
-        # Rendered wallpaper contains red pixels for overdue, green for due-today, amber for TBD
+        # Rendered wallpaper contains red pixels for overdue, amber for due-today, green for TBD
         with tempfile.TemporaryDirectory() as tmp:
             overdue_img = Path(tmp) / "overdue.png"
             due_today_img = Path(tmp) / "due_today.png"
@@ -370,19 +370,22 @@ class TodoWallpaperTests(unittest.TestCase):
             render_todo_image([], [], (1920, 1080), tbd_img, long_term=[{"task": "TBD item", "date": "TBD"}])
 
             with Image.open(overdue_img) as im_over, Image.open(due_today_img) as im_today, Image.open(tbd_img) as im_tbd:
-                # Sample only the Long-Term panel (right third)
-                crop_box = (1280, 120, 1850, 500)
+                # Sample only the Long-Term task rows below the panel header/divider
+                crop_box = (1280, 245, 1850, 500)
                 over_px = list(im_over.crop(crop_box).get_flattened_data())
                 today_px = list(im_today.crop(crop_box).get_flattened_data())
                 tbd_px = list(im_tbd.crop(crop_box).get_flattened_data())
                 self.assertIn((248, 113, 113), over_px)
                 self.assertIn((110, 44, 48), over_px)
-                self.assertIn((74, 222, 128), today_px)
-                self.assertIn((42, 96, 62), today_px)
+                self.assertIn((245, 179, 66), today_px)
+                self.assertIn((88, 70, 36), today_px)
                 self.assertNotIn((248, 113, 113), today_px)
+                self.assertNotIn((74, 222, 128), today_px)
                 self.assertNotIn((248, 113, 113), tbd_px)
-                self.assertNotIn((74, 222, 128), tbd_px)
-                self.assertIn((245, 179, 66), tbd_px)
+                self.assertNotIn((245, 179, 66), tbd_px)
+                self.assertNotIn((88, 70, 36), tbd_px)
+                self.assertIn((74, 222, 128), tbd_px)
+                self.assertIn((42, 96, 62), tbd_px)
 
     def test_notes_lifecycle_and_character_limits(self) -> None:
         import os
