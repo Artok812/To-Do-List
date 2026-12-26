@@ -20,7 +20,7 @@ A simple desktop app that keeps track of your pending and completed tasks in a f
 4. If `ToDo.exe` is currently open, close it first.
 5. Run this command to create the `.exe`:
    ```powershell
-   py -m PyInstaller --noconfirm --onefile --windowed --icon app_icon.ico --name "ToDo" app.py
+   py -m PyInstaller --noconfirm --onefile --windowed --icon images\app_icon.ico --name "ToDo" app.py
    ```
 6. When it finishes, your standalone app will be ready at:
    ```text

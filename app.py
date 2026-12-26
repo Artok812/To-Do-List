@@ -64,8 +64,8 @@ def _load_ui_html() -> str:
 
 
 def _ensure_icon_path() -> Path:
-    """Return path to app_icon.ico on disk, materializing from embedded bytes if needed."""
-    bundled = resource_path("app_icon.ico")
+    """Return path to images/app_icon.ico on disk, materializing from embedded bytes if needed."""
+    bundled = resource_path("images/app_icon.ico")
     if bundled.exists():
         return bundled
     cached = get_config_dir() / "app_icon.ico"
