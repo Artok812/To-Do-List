@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 import ctypes
 from pathlib import Path
 import re
@@ -94,6 +95,15 @@ def _ensure_icon_path() -> Path:
         cached.parent.mkdir(parents=True, exist_ok=True)
         cached.write_bytes(base64.b64decode(APP_ICON_B64))
     return cached
+
+
+def _first_dialog_path(result: Sequence[str] | str | None) -> Path | None:
+    """Convert a pywebview file dialog return value into a Path, or None if cancelled."""
+    if not result:
+        return None
+    if isinstance(result, str):
+        return Path(result)
+    return Path(result[0])
 
 
 def _apply_window_chrome(window: webview.Window, icon_path: Path) -> None:
@@ -280,9 +290,10 @@ class TodoApi:
             directory=initial_dir,
             file_types=("JSON files (*.json)", "All files (*.*)"),
         )
-        if not result:
+        chosen = _first_dialog_path(result)
+        if not chosen:
             return self._state()
-        self._data_path = Path(result[0])
+        self._data_path = chosen
         msg = self._load_active_json(create_if_missing=False)
         return self._state(msg, "#3b82f6")
 
@@ -296,10 +307,10 @@ class TodoApi:
             save_filename="todos.json",
             file_types=("JSON files (*.json)",),
         )
-        if not result:
+        chosen = _first_dialog_path(result)
+        if not chosen:
             return self._state()
-        chosen = result[0] if isinstance(result, (list, tuple)) else result
-        self._data_path = Path(chosen)
+        self._data_path = chosen
         self.pending_tasks = []
         self.completed_tasks = []
         self.long_term_tasks = []
@@ -316,9 +327,9 @@ class TodoApi:
             save_filename=self.image_name,
             file_types=("PNG Image (*.png)", "JPEG Image (*.jpg;*.jpeg)", "Bitmap Image (*.bmp)"),
         )
-        if not result:
+        chosen = _first_dialog_path(result)
+        if not chosen:
             return self._state()
-        chosen = Path(result[0] if isinstance(result, (list, tuple)) else result)
         self._image_dir = chosen.parent
         self.image_name = chosen.name
         self.config_data["image_path_picked"] = True
@@ -333,9 +344,9 @@ class TodoApi:
             webview.FileDialog.FOLDER,
             directory=initial_dir,
         )
-        if not result:
+        chosen = _first_dialog_path(result)
+        if not chosen:
             return self._state()
-        chosen = Path(result[0] if isinstance(result, (list, tuple)) else result)
         self._image_dir = chosen
         self.config_data["image_path_picked"] = True
         self._remember_paths()
@@ -587,6 +598,8 @@ def main() -> None:
         min_size=(980, 620),
         background_color="#0b0d11",
     )
+    if window is None:
+        return
     api._attach_window(window)
     window.events.shown += lambda: _apply_window_chrome(window, icon_path)
 

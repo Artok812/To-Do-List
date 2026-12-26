@@ -183,8 +183,8 @@ def _draw_task_panel(
 
     mono_font = _load_mono_font(max(11, int(17 * scale)))
     sample_bbox = draw.textbbox((0, 0), "00-AAA-0000", font=mono_font)
-    badge_text_w = sample_bbox[2] - sample_bbox[0]
-    badge_text_h = sample_bbox[3] - sample_bbox[1]
+    badge_text_w = int(sample_bbox[2] - sample_bbox[0])
+    badge_text_h = int(sample_bbox[3] - sample_bbox[1])
     badge_pad_x = max(6, int(10 * scale))
     badge_pad_y = max(3, int(5 * scale))
     badge_w = badge_text_w + badge_pad_x * 2
@@ -325,11 +325,11 @@ def render_todo_image(
     time_str = now.strftime("%I:%M %p").lstrip("0")
     subtitle = f"{date_str}  •  {time_str}"
     hb = draw.textbbox((margin_x, margin_top), "To-Do List", font=header_font)
-    sub_y = hb[3] + max(6, int(10 * scale))
+    sub_y = int(hb[3]) + max(6, int(10 * scale))
     draw.text((margin_x, sub_y), subtitle, font=sub_font, fill=(148, 160, 180))
     sb = draw.textbbox((margin_x, sub_y), subtitle, font=sub_font)
 
-    content_top = sb[3] + max(16, int(28 * scale))
+    content_top = int(sb[3]) + max(16, int(28 * scale))
     content_bottom = height - margin_bottom
     content_left = margin_x
     content_right = width - margin_x
@@ -377,10 +377,10 @@ def render_todo_image(
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_kwargs = {}
     if output_path.suffix.lower() in (".jpg", ".jpeg"):
-        save_kwargs["quality"] = 95
-    img.save(str(output_path), **save_kwargs)
+        img.save(str(output_path), quality=95)
+    else:
+        img.save(str(output_path))
     return output_path
 
 
