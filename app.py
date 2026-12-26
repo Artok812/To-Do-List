@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import ctypes
+import os
 from pathlib import Path
 import re
 import sys
@@ -44,6 +45,7 @@ from wallpaper import render_todo_image, set_windows_wallpaper
 
 
 APP_TITLE = "To-Do List & Wallpaper"
+isTesting: bool = False
 WM_SETICON = 0x0080
 ICON_SMALL = 0
 ICON_BIG = 1
@@ -129,10 +131,58 @@ def _apply_window_chrome(window: webview.Window, icon_path: Path) -> None:
         pass
 
 
+def _parse_bool_str(raw: str) -> bool | None:
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def _resolve_is_testing(
+    default: bool | None = None,
+    argv: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Resolve whether past-date validation is bypassed via isTesting."""
+    result = bool(isTesting if default is None else default)
+    env_map = env if env is not None else os.environ
+    for key in ("isTesting", "ISTESTING", "IS_TESTING"):
+        if key in env_map:
+            parsed = _parse_bool_str(env_map[key])
+            if parsed is not None:
+                result = parsed
+                break
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    i = 0
+    while i < len(args):
+        token = args[i].strip()
+        lower = token.lower()
+        if lower in ("--istesting", "--is-testing", "istesting"):
+            if i + 1 < len(args):
+                nxt = _parse_bool_str(args[i + 1])
+                if nxt is not None:
+                    result = nxt
+                    i += 2
+                    continue
+            result = True
+        elif "=" in lower:
+            name, _, val = token.partition("=")
+            if name.lstrip("-").lower() in ("istesting", "is-testing"):
+                parsed = _parse_bool_str(val)
+                if parsed is not None:
+                    result = parsed
+        i += 1
+    return result
+
+
 class TodoApi:
     """Python API exposed to the pywebview frontend."""
 
-    def __init__(self) -> None:
+    def __init__(self, is_testing: bool | None = None) -> None:
+        self.is_testing: bool = _resolve_is_testing() if is_testing is None else bool(is_testing)
         self._window: webview.Window | None = None
         self.config_data: dict[str, Any] = load_app_config()
         self.pending_tasks: list[TaskItem] = []
@@ -219,6 +269,7 @@ class TodoApi:
                 for item in self.long_term_tasks
             ],
             "limits": {"task": MAX_TASK_LENGTH, "note": MAX_NOTE_LENGTH},
+            "is_testing": self.is_testing,
             "status": status,
             "status_color": status_color,
         }
@@ -453,15 +504,25 @@ class TodoApi:
         self._save_json_now()
         return self._state(f"Reordered: {get_task_text(item)}", "#3b82f6")
 
+    def _validate_long_term_date(self, date_str: str) -> str | None:
+        if not self.is_testing and is_long_term_overdue(date_str):
+            return f"Past date '{date_str}' is not allowed unless isTesting is true."
+        return None
+
     def move_active_to_long_term(self, idx: int, chosen_date: str) -> dict[str, Any]:
         if not (0 <= idx < len(self.pending_tasks)):
             return self._state()
-        item = self.pending_tasks.pop(idx)
-        task_text = get_task_text(item)
+        item = self.pending_tasks[idx]
         saved_date = get_task_hidden_date(item)
+        final_date = saved_date or (chosen_date.strip() or "TBD")
+        if not saved_date:
+            date_error = self._validate_long_term_date(final_date)
+            if date_error:
+                return self._state(date_error, "#ef4444")
+        self.pending_tasks.pop(idx)
+        task_text = get_task_text(item)
         note_text = get_task_note(item)
         created_at = get_task_timestamp(item)
-        final_date = saved_date or (chosen_date.strip() or "TBD")
         entry = {"task": task_text, "date": final_date}
         if note_text:
             entry["note"] = note_text
@@ -503,6 +564,9 @@ class TodoApi:
         if error:
             return self._state(error, "#ef4444")
         final_date = date_str.strip() or "TBD"
+        date_error = self._validate_long_term_date(final_date)
+        if date_error:
+            return self._state(date_error, "#ef4444")
         entry = {"task": clean, "date": final_date, "created_at": get_current_timestamp()}
         if clean_note:
             entry["note"] = clean_note
@@ -562,6 +626,10 @@ class TodoApi:
         if error:
             return self._state(error, "#ef4444")
         final_date = new_date.strip() or "TBD"
+        if final_date != existing.get("date", "TBD"):
+            date_error = self._validate_long_term_date(final_date)
+            if date_error:
+                return self._state(date_error, "#ef4444")
         created_at = get_task_timestamp(existing)
         updated = {"task": clean, "date": final_date}
         if final_note:
@@ -586,7 +654,9 @@ def main() -> None:
     except Exception:
         pass
 
-    api = TodoApi()
+    global isTesting
+    isTesting = _resolve_is_testing(isTesting)
+    api = TodoApi(is_testing=isTesting)
     icon_path = _ensure_icon_path()
 
     window = webview.create_window(

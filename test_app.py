@@ -497,6 +497,80 @@ class TodoWallpaperTests(unittest.TestCase):
         self.assertNotIn('href="style.css"', html)
         self.assertNotIn('src="script.js"', html)
 
+    def test_past_date_disallowed_unless_is_testing(self) -> None:
+        import os
+        from datetime import timedelta
+        import app as app_mod
+
+        # CLI, env, and default resolution for isTesting
+        self.assertFalse(app_mod._resolve_is_testing(default=False, argv=[], env={}))
+        self.assertTrue(app_mod._resolve_is_testing(default=True, argv=[], env={}))
+        self.assertTrue(app_mod._resolve_is_testing(default=False, argv=["--isTesting"], env={}))
+        self.assertTrue(app_mod._resolve_is_testing(default=False, argv=["isTesting=true"], env={}))
+        self.assertTrue(app_mod._resolve_is_testing(default=False, argv=["--isTesting", "true"], env={}))
+        self.assertFalse(app_mod._resolve_is_testing(default=True, argv=["--isTesting=false"], env={}))
+        self.assertTrue(app_mod._resolve_is_testing(default=False, argv=[], env={"isTesting": "true"}))
+
+        past_date = (date.today() - timedelta(days=2)).strftime("%d-%b-%Y")
+        today_date = date.today().strftime("%d-%b-%Y")
+        future_date = (date.today() + timedelta(days=3)).strftime("%d-%b-%Y")
+
+        cfg = Path(os.getenv("APPDATA", "")) / "ToDoWallpaper" / "config.json"
+        orig = cfg.read_text(encoding="utf-8") if cfg.exists() else None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Default (isTesting=False) rejects past precise and partial dates
+                api = app_mod.TodoApi(is_testing=False)
+                api._data_path = Path(tmp) / "prod_todos.json"
+                api.pending_tasks = ["Active task"]
+                api.completed_tasks = []
+                api.long_term_tasks = [{"task": "Already overdue", "date": past_date}]
+
+                st_add = api.add_long_term_task("Past add", past_date)
+                self.assertEqual(st_add["status_color"], "#ef4444")
+                self.assertEqual(len(api.long_term_tasks), 1)
+
+                st_partial = api.add_long_term_task("Past year", "2020")
+                self.assertEqual(st_partial["status_color"], "#ef4444")
+                self.assertEqual(len(api.long_term_tasks), 1)
+
+                st_move = api.move_active_to_long_term(0, past_date)
+                self.assertEqual(st_move["status_color"], "#ef4444")
+                self.assertEqual(len(api.pending_tasks), 1)
+                self.assertEqual(len(api.long_term_tasks), 1)
+
+                # Changing an existing task's date to another past date is blocked
+                st_edit_past = api.edit_long_term_task(0, "Already overdue", "2020")
+                self.assertEqual(st_edit_past["status_color"], "#ef4444")
+                self.assertEqual(api.long_term_tasks[0]["date"], past_date)
+
+                # Editing text/note without changing existing overdue date is allowed
+                st_edit_same = api.edit_long_term_task(0, "Renamed overdue", past_date, "Keep note")
+                self.assertNotEqual(st_edit_same["status_color"], "#ef4444")
+                self.assertEqual(api.long_term_tasks[0]["task"], "Renamed overdue")
+
+                # Today, future, and TBD are allowed
+                self.assertNotEqual(api.add_long_term_task("Due today", today_date)["status_color"], "#ef4444")
+                self.assertNotEqual(api.add_long_term_task("Future item", future_date)["status_color"], "#ef4444")
+                self.assertNotEqual(api.add_long_term_task("TBD item", "TBD")["status_color"], "#ef4444")
+                self.assertEqual(len(api.long_term_tasks), 4)
+
+                # isTesting=True allows setting past dates everywhere
+                test_api = app_mod.TodoApi(is_testing=True)
+                test_api._data_path = Path(tmp) / "test_todos.json"
+                test_api.pending_tasks = ["Move me past"]
+                test_api.completed_tasks = []
+                test_api.long_term_tasks = []
+
+                self.assertTrue(test_api._state()["is_testing"])
+                self.assertNotEqual(test_api.add_long_term_task("Past LT", past_date)["status_color"], "#ef4444")
+                self.assertNotEqual(test_api.move_active_to_long_term(0, past_date)["status_color"], "#ef4444")
+                self.assertNotEqual(test_api.edit_long_term_task(0, "Past LT edited", "2020")["status_color"], "#ef4444")
+                self.assertEqual(len(test_api.long_term_tasks), 2)
+        finally:
+            if orig is not None:
+                cfg.write_text(orig, encoding="utf-8")
+
     def test_set_wallpaper_missing_file_raises(self) -> None:
         with self.assertRaises(FileNotFoundError):
             set_windows_wallpaper(Path("Z:/nonexistent_dir/missing_wallpaper.png"))

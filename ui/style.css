@@ -798,6 +798,12 @@ body.is-dragging .task-row:hover .cb-btn {
     cursor: default;
 }
 
+.cal-day.past-disabled {
+    color: #475569;
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
 .partial-options {
     display: flex;
     flex-direction: column;
@@ -830,6 +836,17 @@ body.is-dragging .task-row:hover .cb-btn {
     background: var(--surface);
     font-size: 12px;
     color: var(--text-muted);
+}
+
+.modal-preview.error {
+    color: #f87171;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none;
 }
 
 .modal-field {

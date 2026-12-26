@@ -444,6 +444,8 @@ function renderCalDays() {
     const firstDay = (new Date(calViewYear, calViewMonth, 1).getDay() + 6) % 7; // Mon=0
     const daysInMonth = new Date(calViewYear, calViewMonth + 1, 0).getDate();
     const today = new Date();
+    const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const allowPast = !!(appState && appState.is_testing);
 
     for (let i = 0; i < firstDay; i++) {
     const blank = document.createElement("button");
@@ -455,21 +457,28 @@ function renderCalDays() {
     const btn = document.createElement("button");
     btn.className = "cal-day";
     btn.textContent = day;
+    const cellDate = new Date(calViewYear, calViewMonth, day);
+    const isPastDay = !allowPast && cellDate < todayStart;
     if (calViewYear === today.getFullYear() && calViewMonth === today.getMonth() && day === today.getDate()) {
         btn.classList.add("today");
     }
     if (calViewYear === calSelectedDate.getFullYear() && calViewMonth === calSelectedDate.getMonth() && day === calSelectedDate.getDate()) {
         btn.classList.add("selected");
     }
-    btn.onclick = () => {
+    if (isPastDay) {
+        btn.disabled = true;
+        btn.classList.add("past-disabled");
+    } else {
+        btn.onclick = () => {
         calSelectedDate = new Date(calViewYear, calViewMonth, day);
         renderCalDays();
         updateCalPreview();
-    };
-    btn.ondblclick = () => {
+        };
+        btn.ondblclick = () => {
         calSelectedDate = new Date(calViewYear, calViewMonth, day);
         confirmCalModal();
-    };
+        };
+    }
     grid.appendChild(btn);
     }
 }
@@ -496,8 +505,48 @@ function currentCalValue() {
     return String(yr);
 }
 
+function isPastDateChoice(val) {
+    const txt = (val || "").trim();
+    if (!txt || txt.toUpperCase() === "TBD") return false;
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+    const preciseM = txt.match(/^(\d{2})-([A-Za-z]{3})-(\d{4})$/);
+    if (preciseM) {
+    const mi = MONTHS.findIndex(m => m.toLowerCase() === preciseM[2].toLowerCase());
+    if (mi >= 0) {
+        return new Date(parseInt(preciseM[3], 10), mi, parseInt(preciseM[1], 10)) < todayStart;
+    }
+    }
+    const myM = txt.match(/^([A-Za-z]{3})\s+(\d{4})$/);
+    if (myM) {
+    const mi = MONTHS.findIndex(m => m.toLowerCase() === myM[1].toLowerCase());
+    if (mi >= 0) {
+        const yr = parseInt(myM[2], 10);
+        return new Date(yr, mi + 1, 0) < todayStart;
+    }
+    }
+    const qM = txt.match(/^Q([1-4])\s+(\d{4})$/i);
+    if (qM) {
+    const q = parseInt(qM[1], 10);
+    const yr = parseInt(qM[2], 10);
+    return new Date(yr, q * 3, 0) < todayStart;
+    }
+    const yM = txt.match(/^(\d{4})$/);
+    if (yM) {
+    return new Date(parseInt(yM[1], 10), 11, 31) < todayStart;
+    }
+    return false;
+}
+
 function updateCalPreview() {
-    document.getElementById("calPreview").textContent = `Selected: ${currentCalValue()}`;
+    const val = currentCalValue();
+    const blocked = !(appState && appState.is_testing) && isPastDateChoice(val);
+    const preview = document.getElementById("calPreview");
+    const applyBtn = document.getElementById("calApplyBtn");
+    preview.textContent = blocked ? `Past date not allowed: ${val}` : `Selected: ${val}`;
+    preview.classList.toggle("error", blocked);
+    if (applyBtn) applyBtn.disabled = blocked;
 }
 
 function chooseCalTbd() {
@@ -506,7 +555,12 @@ function chooseCalTbd() {
 }
 
 function confirmCalModal() {
-    if (calCallback) calCallback(currentCalValue());
+    const val = currentCalValue();
+    if (!(appState && appState.is_testing) && isPastDateChoice(val)) {
+    updateCalPreview();
+    return;
+    }
+    if (calCallback) calCallback(val);
     closeCalModal();
 }
 

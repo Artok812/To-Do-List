@@ -10,6 +10,18 @@ A simple desktop app that keeps track of your pending and completed tasks in a f
 - **Remember your choices:** The app remembers the last task file you picked and the last folder where you saved your wallpaper image.
 - **Export & apply:** Click **Export & Set Wallpaper** to set your Windows desktop background (the temporary image is deleted automatically afterwards unless **Keep image** is checked).
 
+## How to Run the App
+1. Make sure **Python** is installed on your computer.
+2. Open a terminal (PowerShell or Command Prompt) in this folder (`D:\To-Do-List`).
+3. Run the app normally:
+   ```powershell
+   py app.py
+   ```
+4. If you want to test with past dates enabled, run:
+   ```powershell
+   py app.py --isTesting=true
+   ```
+
 ## How to Make the `.exe` File
 1. Make sure **Python** is installed on your computer.
 2. Open a terminal (PowerShell or Command Prompt) in this folder (`D:\To-Do-List`).
