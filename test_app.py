@@ -488,6 +488,15 @@ class TodoWallpaperTests(unittest.TestCase):
             if orig is not None:
                 cfg.write_text(orig, encoding="utf-8")
 
+    def test_load_ui_html_inlines_external_style_and_script(self) -> None:
+        import app as app_mod
+
+        html = app_mod._load_ui_html()
+        self.assertIn("--amber:", html)
+        self.assertIn("function initActiveDragReorder()", html)
+        self.assertNotIn('href="style.css"', html)
+        self.assertNotIn('src="script.js"', html)
+
     def test_set_wallpaper_missing_file_raises(self) -> None:
         with self.assertRaises(FileNotFoundError):
             set_windows_wallpaper(Path("Z:/nonexistent_dir/missing_wallpaper.png"))

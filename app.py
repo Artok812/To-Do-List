@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import ctypes
 from pathlib import Path
+import re
 import sys
 from typing import Any
 import webview
@@ -56,11 +57,31 @@ def resource_path(relative_path: str) -> Path:
 
 
 def _load_ui_html() -> str:
-    """Load ui/index.html from disk when available, falling back to embedded HTML."""
+    """Load ui/index.html from disk and inline local CSS/JS assets, falling back to embedded HTML."""
     ui_path = resource_path("ui/index.html")
-    if ui_path.exists():
-        return ui_path.read_text(encoding="utf-8")
-    return UI_HTML
+    if not ui_path.exists():
+        return UI_HTML
+
+    html = ui_path.read_text(encoding="utf-8")
+    css_path = ui_path.parent / "style.css"
+    js_path = ui_path.parent / "script.js"
+    if css_path.exists():
+        css = css_path.read_text(encoding="utf-8")
+        html = re.sub(
+            r'<link\b[^>]*href=["\']style\.css["\'][^>]*/?>',
+            lambda _: f"<style>\n{css}\n</style>",
+            html,
+            flags=re.IGNORECASE,
+        )
+    if js_path.exists():
+        js = js_path.read_text(encoding="utf-8")
+        html = re.sub(
+            r'<script\b[^>]*src=["\']script\.js["\'][^>]*>\s*</script>',
+            lambda _: f"<script>\n{js}\n</script>",
+            html,
+            flags=re.IGNORECASE,
+        )
+    return html
 
 
 def _ensure_icon_path() -> Path:
