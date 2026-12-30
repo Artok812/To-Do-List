@@ -23,6 +23,7 @@ from storage import (
     get_current_timestamp,
     get_default_data_path,
     get_default_image_dir,
+    get_long_term_sort_key,
     get_task_hidden_date,
     get_task_note,
     get_task_text,
@@ -263,6 +264,7 @@ class TodoApi:
                     "task": item.get("task", ""),
                     "date": item.get("date", "TBD"),
                     "note": get_task_note(item) or "",
+                    "sort_key": get_long_term_sort_key(item.get("date", "TBD")).isoformat(),
                     "overdue": is_long_term_overdue(item.get("date", "TBD")),
                     "due_today": is_long_term_due_today(item.get("date", "TBD")),
                 }
@@ -639,6 +641,24 @@ class TodoApi:
         self.long_term_tasks[idx] = updated
         self._save_json_now()
         return self._state(f"Updated long-term task [{final_date}]: {clean}", "#f59e0b")
+
+    def reorder_long_term_task(self, from_idx: int, to_idx: int) -> dict[str, Any]:
+        src = int(from_idx)
+        dst = int(to_idx)
+        n = len(self.long_term_tasks)
+        if not (0 <= src < n and 0 <= dst < n) or src == dst:
+            return self._state()
+        src_key = get_long_term_sort_key(self.long_term_tasks[src].get("date", "TBD"))
+        lo, hi = (src, dst) if src < dst else (dst, src)
+        if any(
+            get_long_term_sort_key(self.long_term_tasks[i].get("date", "TBD")) != src_key
+            for i in range(lo, hi + 1)
+        ):
+            return self._state()
+        item = self.long_term_tasks.pop(src)
+        self.long_term_tasks.insert(dst, item)
+        self._save_json_now()
+        return self._state(f"Reordered long-term: {item.get('task', '')}", "#f59e0b")
 
     def delete_long_term_task(self, idx: int) -> dict[str, Any]:
         if not (0 <= idx < len(self.long_term_tasks)):

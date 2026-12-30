@@ -63,6 +63,7 @@ function initStaticControls() {
     document.getElementById("editTaskInput").addEventListener("input", updateEditCounters);
     document.getElementById("editNoteInput").addEventListener("input", updateEditCounters);
     initActiveDragReorder();
+    initLongTermDragReorder();
 }
 
 function applyState(state) {
@@ -142,8 +143,17 @@ function renderLists() {
     </div>
     `).join("") : `<div class="empty-state">No completed tasks.</div>`;
 
-    ltEl.innerHTML = longTerm.length ? longTerm.map((item, idx) => `
-    <div class="task-row" ondblclick="openEditLongTerm(${idx})">
+    const ltGroupCounts = {};
+    longTerm.forEach(item => {
+        const key = item.sort_key || "";
+        ltGroupCounts[key] = (ltGroupCounts[key] || 0) + 1;
+    });
+
+    ltEl.innerHTML = longTerm.length ? longTerm.map((item, idx) => {
+        const sortKey = item.sort_key || "";
+        const canDrag = (ltGroupCounts[sortKey] || 0) > 1;
+        return `
+    <div class="task-row${canDrag ? " draggable-row" : ""}" data-lt-idx="${idx}" data-sort-key="${escapeHtml(sortKey)}" ondblclick="openEditLongTerm(${idx})">
         <div class="cb-slot">
         <button class="cb-btn" title="Mark complete" onclick="completeLongTerm(${idx})"></button>
         </div>
@@ -158,7 +168,8 @@ function renderLists() {
         <button class="icon-btn delete" title="Delete" onclick="deleteLongTerm(${idx})">${SVG_DELETE}</button>
         </div>
     </div>
-    `).join("") : `<div class="empty-state">No long-term tasks.</div>`;
+    `;
+    }).join("") : `<div class="empty-state">No long-term tasks.</div>`;
 }
 
 // API Actions
@@ -288,6 +299,144 @@ function initActiveDragReorder() {
     const rect = row.getBoundingClientRect();
     drag = {
         fromIdx,
+        row,
+        rect,
+        startX: e.clientX,
+        startY: e.clientY,
+        offsetY: e.clientY - rect.top,
+        active: false,
+        insertPos: fromIdx,
+        ghost: null,
+        indicator: null,
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    });
+}
+
+async function reorderLongTermTask(fromIdx, toIdx) {
+    if (!appState || !Array.isArray(appState.long_term)) return;
+    const items = appState.long_term;
+    if (fromIdx < 0 || fromIdx >= items.length || toIdx < 0 || toIdx >= items.length || fromIdx === toIdx) return;
+    if (items[fromIdx].sort_key !== items[toIdx].sort_key) return;
+    const [moved] = items.splice(fromIdx, 1);
+    items.splice(toIdx, 0, moved);
+    renderLists();
+    applyState(await window.pywebview.api.reorder_long_term_task(fromIdx, toIdx));
+}
+
+function initLongTermDragReorder() {
+    const listEl = document.getElementById("longTermList");
+    let drag = null;
+
+    function updateDropPosition(clientY) {
+    const listRect = listEl.getBoundingClientRect();
+    if (clientY < listRect.top + 28) listEl.scrollTop -= 8;
+    else if (clientY > listRect.bottom - 28) listEl.scrollTop += 8;
+
+    const rows = Array.from(listEl.querySelectorAll(".task-row"));
+    if (rows.length === 0) return;
+
+    const groupStart = Math.max(0, Math.min(drag.groupStart, rows.length - 1));
+    const groupEnd = Math.max(groupStart, Math.min(drag.groupEnd, rows.length - 1));
+
+    if (drag.ghost) {
+        const minTop = rows[groupStart].getBoundingClientRect().top;
+        const maxTop = Math.max(minTop, rows[groupEnd].getBoundingClientRect().bottom - drag.rect.height);
+        const clampedGhostTop = Math.max(minTop, Math.min(clientY - drag.offsetY, maxTop));
+        drag.ghost.style.top = `${clampedGhostTop}px`;
+    }
+
+    let insertPos = groupEnd + 1;
+    for (let i = groupStart; i <= groupEnd; i++) {
+        const r = rows[i].getBoundingClientRect();
+        if (clientY < r.top + r.height / 2) {
+        insertPos = i;
+        break;
+        }
+    }
+    drag.insertPos = insertPos;
+
+    const lineY = insertPos <= groupEnd
+        ? rows[insertPos].getBoundingClientRect().top - 1.5
+        : rows[groupEnd].getBoundingClientRect().bottom + 1.5;
+    const clampedY = Math.max(listRect.top + 3, Math.min(lineY, listRect.bottom - 3));
+    drag.indicator.style.left = `${listRect.left + 8}px`;
+    drag.indicator.style.width = `${Math.max(0, listRect.width - 16)}px`;
+    drag.indicator.style.top = `${clampedY}px`;
+    }
+
+    function onPointerMove(e) {
+    if (!drag) return;
+    if (!drag.active) {
+        if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 5) return;
+        drag.active = true;
+        document.body.classList.add("is-dragging");
+        window.getSelection()?.removeAllRanges();
+        drag.row.classList.add("dragging-source");
+
+        const ghost = drag.row.cloneNode(true);
+        ghost.classList.remove("dragging-source");
+        ghost.classList.add("drag-ghost");
+        ghost.style.left = `${drag.rect.left}px`;
+        ghost.style.top = `${drag.rect.top}px`;
+        ghost.style.width = `${drag.rect.width}px`;
+        document.body.appendChild(ghost);
+        drag.ghost = ghost;
+
+        const indicator = document.createElement("div");
+        indicator.className = "drop-indicator";
+        document.body.appendChild(indicator);
+        drag.indicator = indicator;
+    }
+    updateDropPosition(e.clientY);
+    }
+
+    function cleanupDrag(cancelled) {
+    if (!drag) return;
+    const current = drag;
+    drag = null;
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", onPointerCancel);
+
+    document.body.classList.remove("is-dragging");
+    current.row.classList.remove("dragging-source");
+    if (current.ghost) current.ghost.remove();
+    if (current.indicator) current.indicator.remove();
+
+    if (!current.active || cancelled) return;
+    const toIdx = current.insertPos > current.fromIdx ? current.insertPos - 1 : current.insertPos;
+    if (toIdx !== current.fromIdx) {
+        reorderLongTermTask(current.fromIdx, toIdx);
+    }
+    }
+
+    function onPointerUp() { cleanupDrag(false); }
+    function onPointerCancel() { cleanupDrag(true); }
+
+    listEl.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    const row = e.target.closest(".task-row.draggable-row");
+    if (!row || !appState || (appState.long_term || []).length < 2) return;
+    const fromIdx = parseInt(row.dataset.ltIdx, 10);
+    const sortKey = row.dataset.sortKey || "";
+    if (Number.isNaN(fromIdx) || !sortKey) return;
+
+    const rows = Array.from(listEl.querySelectorAll(".task-row"));
+    let groupStart = fromIdx;
+    let groupEnd = fromIdx;
+    while (groupStart > 0 && rows[groupStart - 1].dataset.sortKey === sortKey) groupStart--;
+    while (groupEnd < rows.length - 1 && rows[groupEnd + 1].dataset.sortKey === sortKey) groupEnd++;
+    if (groupStart === groupEnd) return;
+
+    const rect = row.getBoundingClientRect();
+    drag = {
+        fromIdx,
+        sortKey,
+        groupStart,
+        groupEnd,
         row,
         rect,
         startX: e.clientX,

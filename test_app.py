@@ -571,6 +571,97 @@ class TodoWallpaperTests(unittest.TestCase):
             if orig is not None:
                 cfg.write_text(orig, encoding="utf-8")
 
+    def test_reorder_long_term_within_effective_due_date(self) -> None:
+        import os
+        import app as app_mod
+
+        cfg = Path(os.getenv("APPDATA", "")) / "ToDoWallpaper" / "config.json"
+        orig = cfg.read_text(encoding="utf-8") if cfg.exists() else None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                api = app_mod.TodoApi(is_testing=True)
+                api._data_path = Path(tmp) / "lt_reorder.json"
+                api.long_term_tasks = [
+                    {"task": "April task", "date": "Apr 2027"},
+                    {"task": "Q1 task", "date": "Q1 2027"},
+                    {"task": "Q2 task", "date": "Q2 2027", "note": "Quarter goal"},
+                    {"task": "Jun 30 precise", "date": "30-Jun-2027"},
+                    {"task": "Jun partial", "date": "Jun 2027"},
+                    {"task": "TBD A", "date": "TBD"},
+                    {"task": "TBD B", "date": "TBD"},
+                ]
+                st = api._state()
+                self.assertEqual(
+                    [t["task"] for t in st["long_term"]],
+                    [
+                        "Q1 task",
+                        "April task",
+                        "Q2 task",
+                        "Jun 30 precise",
+                        "Jun partial",
+                        "TBD A",
+                        "TBD B",
+                    ],
+                )
+                # Q2, 30-Jun-2027, and Jun 2027 share effective sort_key 2027-06-30
+                self.assertEqual(st["long_term"][2]["sort_key"], "2027-06-30")
+                self.assertEqual(st["long_term"][3]["sort_key"], "2027-06-30")
+                self.assertEqual(st["long_term"][4]["sort_key"], "2027-06-30")
+                self.assertEqual(st["long_term"][5]["sort_key"], "9999-12-31")
+
+                # Reordering within 2027-06-30 group is allowed (30-Jun above Q2)
+                st = api.reorder_long_term_task(3, 2)
+                self.assertEqual(
+                    [t["task"] for t in st["long_term"]],
+                    [
+                        "Q1 task",
+                        "April task",
+                        "Jun 30 precise",
+                        "Q2 task",
+                        "Jun partial",
+                        "TBD A",
+                        "TBD B",
+                    ],
+                )
+                # Preserved note and persisted order across JSON reload
+                self.assertEqual(st["long_term"][3]["note"], "Quarter goal")
+                reloaded = load_todo_data(api._data_path)
+                self.assertEqual(
+                    [t["task"] for t in sort_long_term_tasks(reloaded["long_term"])],
+                    [
+                        "Q1 task",
+                        "April task",
+                        "Jun 30 precise",
+                        "Q2 task",
+                        "Jun partial",
+                        "TBD A",
+                        "TBD B",
+                    ],
+                )
+
+                # Reordering within TBD group is allowed
+                st = api.reorder_long_term_task(6, 5)
+                self.assertEqual([t["task"] for t in st["long_term"][5:]], ["TBD B", "TBD A"])
+
+                # Cross-group reorders are blocked: Q2 cannot go above April/Q1, TBD cannot go above any date
+                for src, dst in ((3, 1), (3, 0), (5, 4), (5, 0), (2, 5)):
+                    st = api.reorder_long_term_task(src, dst)
+                    self.assertEqual(
+                        [t["task"] for t in st["long_term"]],
+                        [
+                            "Q1 task",
+                            "April task",
+                            "Jun 30 precise",
+                            "Q2 task",
+                            "Jun partial",
+                            "TBD B",
+                            "TBD A",
+                        ],
+                    )
+        finally:
+            if orig is not None:
+                cfg.write_text(orig, encoding="utf-8")
+
     def test_set_wallpaper_missing_file_raises(self) -> None:
         with self.assertRaises(FileNotFoundError):
             set_windows_wallpaper(Path("Z:/nonexistent_dir/missing_wallpaper.png"))

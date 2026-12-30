@@ -680,6 +680,10 @@ body.is-dragging .task-row:hover .cb-btn {
     display: flex;
 }
 
+#calModal {
+    z-index: 60;
+}
+
 .modal {
     width: 360px;
     max-width: 92vw;
