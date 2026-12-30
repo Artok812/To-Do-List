@@ -589,7 +589,11 @@ def save_todo_data(
         "pending": [_serialize_item(item) for item in pending],
         "completed": [_serialize_item(item) for item in completed],
         "long_term": [_serialize_long_term(item) for item in long_term],
-        "aspect_ratio": dict(aspect_ratio),
+        "aspect_ratio": {
+            "width": aspect_ratio["width"],
+            "height": aspect_ratio["height"],
+            "unit": aspect_ratio["unit"],
+        },
     }
     with json_path.open("w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)

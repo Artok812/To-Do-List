@@ -93,6 +93,8 @@ class TodoWallpaperTests(unittest.TestCase):
             ]
 
             save_todo_data(json_path, pending, completed, ar, long_term=long_term)
+            raw_saved = __import__("json").loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(raw_saved["aspect_ratio"].keys()), {"width", "height", "unit"})
             loaded = load_todo_data(json_path)
 
             self.assertEqual(loaded["pending"], pending)
